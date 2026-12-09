@@ -239,66 +239,63 @@ def test_diagnose_endpoint_returns_the_finding(client, monkeypatch):
 
 
 def test_mount_reports_a_device_that_refuses(client, monkeypatch):
+    from sesame import engine
+
     connect(client)
 
-    async def broken_mount(lockdown):
+    async def broken_mount(rsd):
         raise RuntimeError("image not found")
 
-    async def fake_lockdown(serial=None, **kwargs):
-        return object()
-
-    import pymobiledevice3.lockdown as lockdown_module
-    import pymobiledevice3.services.mobile_image_mounter as mounter_module
-
-    monkeypatch.setattr(lockdown_module, "create_using_usbmux", fake_lockdown)
-    monkeypatch.setattr(mounter_module, "auto_mount", broken_mount)
+    monkeypatch.setattr(engine, "mount_developer_image", broken_mount)
 
     response = client.post("/api/mount")
     assert response.status_code == 502
     assert "RuntimeError" in response.json()["detail"]
 
 
-def test_mount_succeeds_against_a_willing_device(client, monkeypatch):
+def test_mount_goes_over_the_tunnel(client, device, monkeypatch):
+    from sesame import engine
+
     connect(client)
     mounted = []
 
-    async def auto_mount(lockdown):
-        mounted.append(True)
+    async def fake_mount(rsd):
+        mounted.append(rsd)
 
-    async def fake_lockdown(serial=None, **kwargs):
-        return object()
-
-    import pymobiledevice3.lockdown as lockdown_module
-    import pymobiledevice3.services.mobile_image_mounter as mounter_module
-
-    monkeypatch.setattr(lockdown_module, "create_using_usbmux", fake_lockdown)
-    monkeypatch.setattr(mounter_module, "auto_mount", auto_mount)
+    monkeypatch.setattr(engine, "mount_developer_image", fake_mount)
 
     assert client.post("/api/mount").json() == {"mounted": True}
-    assert mounted == [True]
+    # iOS 27 only takes the image over RSD, never over a usbmux lockdown.
+    assert mounted == [device.rsd]
 
 
-def test_a_lost_session_stops_the_route(client, device):
+def test_a_dropped_link_holds_the_route_until_it_returns(client, device):
     import time
 
     connect(client)
     client.post("/api/route/start", json=ROUTE)
     assert client.get("/api/status").json()["route"]["running"] is True
 
-    # The device is gone for good and every reconnect attempt will fail.
-    device.available = False
-    device.fail_opens = 99
+    device.fail_opens = 3
     device.simulation.fail_next = ConnectionResetError("peer went away")
 
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        body = client.get("/api/status").json()
-        if body["session"]["state"] == "error" and not body["route"]["running"]:
-            return
-        time.sleep(0.05)
+    def wait_for(condition):
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            body = client.get("/api/status").json()
+            if condition(body):
+                return body
+            time.sleep(0.02)
+        raise AssertionError(f"never happened: {client.get('/api/status').json()}")
 
-    # A route still reporting progress against a dead session is a lie.
-    raise AssertionError(f"route never stopped: {client.get('/api/status').json()}")
+    # Paused, not stopped, while the link is down: walking on would make the
+    # device jump ahead once it is back.
+    held = wait_for(lambda body: body["session"]["state"] == "reconnecting")
+    assert held["route"]["running"] is True
+    assert held["route"]["paused"] is True
+
+    back = wait_for(lambda body: body["session"]["state"] == "connected" and not body["route"]["paused"])
+    assert back["route"]["running"] is True
 
 
 # -- saved routes ----------------------------------------------------------

@@ -1,4 +1,4 @@
-# sesame
+# ㄑsesame
 
 Simulate your iPhone's GPS location from a map in your browser. Click to teleport, or draw a
 route and walk it at a real, constant speed.
@@ -9,7 +9,7 @@ Built on [pymobiledevice3](https://github.com/doronz88/pymobiledevice3). macOS o
 
 - macOS
 - An iPhone or iPad running **iOS 17 or later**, with Developer Mode enabled
-  (Settings → Privacy & Security → Developer Mode)
+(Settings → Privacy & Security → Developer Mode)
 - Python 3.13 or newer (macOS ships 3.9 — see below)
 
 The device must be reachable from this Mac — over USB, or over Wi-Fi once it has been paired.
@@ -20,8 +20,22 @@ The device must be reachable from this Mac — over USB, or over Wi-Fi once it h
 pipx install git+https://github.com/SesameH/Sesame-GPS.git
 ```
 
-`sesame` is then on your `PATH`. Upgrade with `pipx upgrade sesame`, remove it with
-`pipx uninstall sesame`.
+`sesame` is then on your `PATH`. Remove it with `pipx uninstall sesame`.
+
+### Upgrading
+
+```bash
+pipx upgrade sesame                     # uv: uv tool upgrade sesame
+sudo $(which sesame) daemon install     # the running daemon still has the old code
+sesame --version                        # e.g. sesame 0.1.1.dev30+ge46a1ec — the commit you are on
+```
+
+Every commit installs as its own version, so an upgrade always lands on the latest one.
+`pipx upgrade` only moves a dependency when the new version requires it; `pipx reinstall sesame`
+rebuilds the environment with the newest of everything (`uv tool upgrade` already does).
+
+Coming from a version that reports `sesame 0.1.0` (or has no `--version`) and the upgrade fails
+with `Permission denied`, see [Troubleshooting](#troubleshooting).
 
 ### If you don't have pipx
 
@@ -242,7 +256,7 @@ Switch in the top right. All three need no API key:
 
 ## Troubleshooting
 
-**`cannot reach tunneld`** — the daemon isn't running, or wasn't started with `sudo`.
+`**cannot reach tunneld**` — the daemon isn't running, or wasn't started with `sudo`.
 
 **No devices found** — check the cable, "Trust This Computer" on the device, and Settings →
 Privacy & Security → Developer Mode. Then run `sesame doctor`.
@@ -264,6 +278,16 @@ for you.
 access. On iOS 17+ this must be redone after every device reboot.
 
 **The reconnect counter keeps climbing** — try a different cable or port.
+
+**Upgrading fails with `Permission denied` on a `__pycache__` folder** — older versions let the
+root-run daemon write bytecode into the install. Hand it back to yourself, upgrade, then reinstall
+the daemon so it runs the new code:
+
+```bash
+sudo chown -R "$USER" "$(pipx environment --value PIPX_LOCAL_VENVS)/sesame"   # uv: "$(uv tool dir)/sesame"
+pipx upgrade sesame                                                            # uv: uv tool upgrade sesame
+sudo $(which sesame) daemon install
+```
 
 ## A note on exposure
 

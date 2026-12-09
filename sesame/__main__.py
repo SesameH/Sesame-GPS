@@ -27,7 +27,7 @@ import uvicorn
 from pymobiledevice3.tunneld.api import TUNNELD_DEFAULT_ADDRESS
 
 from sesame import __version__
-from sesame.engine import discoverable_udids, pair_record_folder, tunneld_tunnel_count
+from sesame.engine import discoverable_udids, pair_record_folder, tunneld_tunnel_count, usb_udids
 from sesame.server import create_app
 
 LAUNCHD_LABEL = "com.sesame.tunneld"
@@ -37,11 +37,15 @@ LAUNCHD_LOG = "/var/log/sesame-tunneld.log"
 WATCHDOG_LABEL = "com.sesame.watchdog"
 WATCHDOG_PLIST = Path("/Library/LaunchDaemons") / f"{WATCHDOG_LABEL}.plist"
 WATCHDOG_LOG = "/var/log/sesame-watchdog.log"
-WATCHDOG_INTERVAL = 120
+WATCHDOG_INTERVAL = 60
 # Restarting cannot help more often than the daemon takes to find a device, and
 # a tighter loop would just churn.
 WATCHDOG_COOLDOWN = 300
 WATCHDOG_STAMP = Path("/var/tmp/sesame-watchdog.stamp")
+
+# Every Python process sesame starts as root runs out of the user's own install;
+# see sesame._no_bytecode_as_root for why it must not write bytecode there.
+ROOT_ENVIRONMENT = {"PYTHONDONTWRITEBYTECODE": "1"}
 
 TUNNELD_STARTUP_TIMEOUT = 30.0
 # The daemon enumerates its tunnels to answer, which on a busy machine has been
@@ -107,7 +111,7 @@ def ensure_tunneld(gui_sudo: bool = False) -> bool:
         # spawns, then AppleScript escaping for the literal it sits inside. A
         # pipx install lives under the home directory, so an account name with
         # a space in it splits the path without the first one.
-        command = f"{shlex.quote(executable)} remote tunneld --daemonize"
+        command = f"PYTHONDONTWRITEBYTECODE=1 {shlex.quote(executable)} remote tunneld --daemonize"
         launch = [
             "osascript",
             "-e",
@@ -122,7 +126,16 @@ def ensure_tunneld(gui_sudo: bool = False) -> bool:
         return False
     else:
         print("tunneld 沒在跑，正在用 sudo 啟動（會問你密碼，只問這一次）…", flush=True)
-        launch = ["sudo", executable, "remote", "tunneld", "--daemonize"]
+        # sudo resets the environment, so the variable has to go through env.
+        launch = [
+            "sudo",
+            "/usr/bin/env",
+            "PYTHONDONTWRITEBYTECODE=1",
+            executable,
+            "remote",
+            "tunneld",
+            "--daemonize",
+        ]
 
     try:
         subprocess.run(launch, capture_output=gui_sudo, text=True, check=True)
@@ -174,6 +187,7 @@ def daemon_install(watchdog: bool = True) -> int:
     plist = {
         "Label": LAUNCHD_LABEL,
         "ProgramArguments": [executable, "remote", "tunneld"],
+        "EnvironmentVariables": ROOT_ENVIRONMENT,
         "RunAtLoad": True,
         "KeepAlive": True,
         "StandardOutPath": LAUNCHD_LOG,
@@ -206,6 +220,7 @@ def _install_watchdog() -> int:
     plist = {
         "Label": WATCHDOG_LABEL,
         "ProgramArguments": [str(executable), "daemon", "watchdog"],
+        "EnvironmentVariables": ROOT_ENVIRONMENT,
         "RunAtLoad": True,
         "StartInterval": WATCHDOG_INTERVAL,
         "StandardOutPath": WATCHDOG_LOG,
@@ -256,6 +271,12 @@ def daemon_restart() -> int:
         print(f"要 root。請跑：sudo {sys.argv[0]} daemon restart", file=sys.stderr)
         return 1
 
+    if LAUNCHD_PLIST.exists():
+        # launchd owns this one. Killing it by hand and starting another would
+        # race KeepAlive, which respawns its own copy onto the same port.
+        subprocess.run(["launchctl", "kickstart", "-k", f"system/{LAUNCHD_LABEL}"], check=False)
+        return _wait_for_restarted_tunneld()
+
     subprocess.run(["pkill", "-f", "remote tunneld"], check=False, capture_output=True)
     for _ in range(20):
         if not tunneld_is_up():
@@ -268,6 +289,10 @@ def daemon_restart() -> int:
         return 1
 
     subprocess.run([executable, "remote", "tunneld", "--daemonize"], check=False)
+    return _wait_for_restarted_tunneld()
+
+
+def _wait_for_restarted_tunneld() -> int:
     deadline = time.monotonic() + TUNNELD_STARTUP_TIMEOUT
     while time.monotonic() < deadline:
         if tunneld_is_up():
@@ -301,11 +326,18 @@ def daemon_watchdog() -> int:
         return 0  # working
     if _restarted_recently():
         return 0
-    if not asyncio.run(discoverable_udids()):
+    # The cable is checked first: it is instant, where browsing the network
+    # takes seconds. A phone on USB that tunneld has no tunnel for is the
+    # same stuck daemon as one on Wi-Fi.
+    reachable = asyncio.run(usb_udids()) or asyncio.run(discoverable_udids())
+    if not reachable:
         return 0  # nothing to reach, so nothing is wrong
 
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print(f"{stamp} tunneld holds no tunnels with a device reachable; restarting", flush=True)
+    print(
+        f"{stamp} tunneld holds no tunnels with {', '.join(sorted(reachable))} reachable; restarting",
+        flush=True,
+    )
     with contextlib.suppress(OSError):
         WATCHDOG_STAMP.parent.mkdir(parents=True, exist_ok=True)
         WATCHDOG_STAMP.touch()
@@ -351,6 +383,9 @@ def doctor() -> int:
     from sesame.engine import diagnose_wifi, tunneld_tunnel_count
 
     problems = 0
+
+    # The first thing to know about a report from someone else's machine.
+    print(f"· sesame {__version__}")
 
     if tunneld_is_up():
         print("✓ tunneld 有回應")
@@ -615,6 +650,19 @@ def refresh_launch_services(bundle: Path) -> None:
         subprocess.run([LSREGISTER, "-f", str(bundle)], check=False, capture_output=True)
 
 
+def bundle_version(package_version: str) -> str:
+    """The numeric release part, e.g. ``0.1.1`` from ``0.1.1.dev142+g9e6b07c``.
+
+    macOS expects ``CFBundleVersion`` to be dot-separated integers.
+    """
+    numbers = []
+    for part in package_version.split("."):
+        if not part.isdigit():
+            break
+        numbers.append(part)
+    return ".".join(numbers) or "0"
+
+
 def app_build(destination: Path, port: int, icon: Path | None = None, rounded: bool = True) -> int:
     """Generate a double-clickable ``.app`` that launches the server.
 
@@ -655,8 +703,8 @@ def app_build(destination: Path, port: int, icon: Path | None = None, rounded: b
         "CFBundleExecutable": APP_NAME,
         "CFBundlePackageType": "APPL",
         "CFBundleInfoDictionaryVersion": "6.0",
-        "CFBundleShortVersionString": __version__,
-        "CFBundleVersion": __version__,
+        "CFBundleShortVersionString": bundle_version(__version__),
+        "CFBundleVersion": bundle_version(__version__),
         "NSHighResolutionCapable": True,
         "LSMinimumSystemVersion": "13.0",
     }
@@ -800,6 +848,7 @@ def serve(args: argparse.Namespace) -> int:
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="sesame", description=__doc__)
+    parser.add_argument("--version", action="version", version=f"sesame {__version__}")
     subparsers = parser.add_subparsers(dest="command")
 
     serve_parser = subparsers.add_parser("serve", help="啟動網頁介面（預設）")
@@ -865,7 +914,8 @@ def main() -> None:
 
     # Bare `sesame --open` keeps working: fall through to the serve subcommand.
     argv = sys.argv[1:]
-    if not argv or argv[0] not in {"serve", "daemon", "app", "pair", "doctor", "setup", "-h", "--help"}:
+    commands = {"serve", "daemon", "app", "pair", "doctor", "setup", "-h", "--help", "--version"}
+    if not argv or argv[0] not in commands:
         argv = ["serve", *argv]
     args = parser.parse_args(argv)
 

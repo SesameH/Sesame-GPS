@@ -247,6 +247,8 @@ const STRINGS = {
     pickDevice: 'Pick a device first.',
     paired: (macs) => `Paired (Wi-Fi MAC ${macs}). You can unplug now.`,
     mounted: 'Developer Disk Image mounted.',
+    autoConnecting: (name) => `Found ${name} — connecting.`,
+    autoConnectFailed: 'Could not connect yet. Retrying on its own; unlock the phone if it is locked.',
     stillLooking: 'Still looking. A freshly started tunnel takes a few seconds to see a phone '
       + 'over Wi-Fi, and the phone must be unlocked.',
     checking: 'Checking…', diagnoseFailed: 'Diagnosis failed',
@@ -322,6 +324,8 @@ const STRINGS = {
     pickDevice: '先選一台裝置。',
     paired: (macs) => `配對完成（WiFi MAC ${macs}）。可以拔線了。`,
     mounted: 'DDI 掛載完成。',
+    autoConnecting: (name) => `偵測到 ${name}，自動連線中。`,
+    autoConnectFailed: '暫時連不上，會自己重試；手機鎖著的話先解鎖。',
     stillLooking: '還在找裝置。剛啟動的 tunnel 要幾秒才會看到 WiFi 上的手機，手機也要解鎖。',
     checking: '檢查中…', diagnoseFailed: '診斷失敗',
     wifiOk: 'WiFi 探索設定正常',
@@ -943,6 +947,7 @@ async function refreshDevices({ attempt = 0 } = {}) {
   const online = devices.filter((device) => device.online);
   if (online.length) {
     fillDeviceSelect(devices);
+    watchForDevice();
     return;
   }
 
@@ -973,14 +978,88 @@ async function refreshDevices({ attempt = 0 } = {}) {
   showWifiDiagnosis();
 }
 
+// ---- automatic connection ------------------------------------------------
+// While nothing is connected the device list is polled in the background, so a
+// phone that is plugged in, unlocked or back in range later is picked up
+// without anyone pressing Refresh. The phone used last is reconnected to on
+// sight; with none remembered, a single phone is the obvious choice. Once
+// connected the server keeps the link alive on its own.
+
+const WATCH_MS = 5000;
+const AUTO_RETRY_MAX_MS = 60000;
+
+// Off once the user disconnects on purpose, back on when they connect again.
+let autoConnect = true;
+let autoBusy = false;
+let autoFailures = 0;
+let autoNextAt = 0;
+
+function rememberedUdid() {
+  try { return localStorage.getItem('sesame.lastUdid'); } catch (error) { return null; }
+}
+
+function rememberUdid(udid) {
+  try { localStorage.setItem('sesame.lastUdid', udid); } catch (error) { /* private mode */ }
+}
+
+function pickAutoTarget(devices) {
+  const online = devices.filter((device) => device.online);
+  const remembered = rememberedUdid();
+  // With a phone remembered, only that one: taking over a different phone's
+  // GPS just because it happens to be plugged in would be a surprise.
+  if (remembered) return online.find((device) => device.udid === remembered) || null;
+  return online.length === 1 ? online[0] : null;
+}
+
+async function watchForDevice() {
+  if (!autoConnect || autoBusy || scanTimer !== null || !lastSnapshot) return;
+  if (!['disconnected', 'error'].includes(lastSnapshot.session.state)) return;
+  if (Date.now() < autoNextAt) return;
+
+  autoBusy = true;
+  try {
+    let devices;
+    try {
+      devices = await fetchDevices();
+    } catch (error) {
+      return;  // tunneld not answering; the status line already says so
+    }
+    if (devices.some((device) => device.online)) $('diagnosis').style.display = 'none';
+    fillDeviceSelect(devices);
+
+    const target = pickAutoTarget(devices);
+    if (!target || !autoConnect) return;
+    $('deviceSelect').value = target.udid;
+    if (autoFailures === 0) toast(t('autoConnecting')(target.name));
+    try {
+      await api('/api/connect', { udid: target.udid });
+      autoFailures = 0;
+    } catch (error) {
+      autoFailures += 1;
+      autoNextAt = Date.now() + Math.min(AUTO_RETRY_MAX_MS, WATCH_MS * 2 ** autoFailures);
+      if (autoFailures === 1) toast(t('autoConnectFailed'));
+    }
+  } finally {
+    autoBusy = false;
+  }
+}
+
+setInterval(watchForDevice, WATCH_MS);
+
 $('refreshBtn').onclick = () => refreshDevices();
 $('connectBtn').onclick = async () => {
   const udid = $('deviceSelect').value;
   if (!udid) { toast(t('pickDevice')); return; }
   stopScanning();
+  autoConnect = true;
+  autoFailures = 0;
+  autoNextAt = 0;
   try { await api('/api/connect', { udid }); } catch (error) { toast(error.message); }
 };
-$('disconnectBtn').onclick = () => api('/api/disconnect').catch((e) => toast(e.message));
+$('disconnectBtn').onclick = () => {
+  autoConnect = false;
+  api('/api/disconnect').catch((e) => toast(e.message));
+};
 $('pairBtn').onclick = async () => {
   const button = $('pairBtn');
   button.disabled = true;
@@ -1017,6 +1096,7 @@ function render(snapshot) {
   lastSnapshot = snapshot;
   const session = snapshot.session;
   const route = snapshot.route;
+  if (session.state === 'connected' && session.udid) rememberUdid(session.udid);
 
   $('stateDot').className = 'dot ' + session.state;
   $('stateText').textContent = t(STATE_KEYS[session.state]) || session.state;

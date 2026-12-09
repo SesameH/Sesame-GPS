@@ -10,6 +10,7 @@ import pytest
 
 from sesame import engine
 from sesame.engine import DeviceSession, State
+from tests import conftest
 from tests.conftest import settle
 
 
@@ -82,14 +83,89 @@ async def test_reconnect_retries_until_the_tunnel_returns(session, device):
     assert device.opens >= 4
 
 
-async def test_giving_up_leaves_a_readable_error(session, device):
+async def test_reconnect_never_gives_up_while_the_device_is_away(session, device):
     await session.connect("UDID-1")
-    device.fail_opens = 99  # longer than RECONNECT_BACKOFF
+    device.fail_opens = 50  # far more attempts than RECONNECT_BACKOFF lists
     device.simulation.fail_next = ConnectionResetError("peer went away")
 
     session.push((25.5, 121.5))
-    assert await settle(lambda: session.status.state is State.ERROR, timeout=3)
-    assert "unreachable" in session.status.error
+    assert await settle(lambda: device.opens > 10, timeout=5)
+    # Still trying, and saying why it has not got there yet.
+    assert session.status.state is State.RECONNECTING
+    assert "tunnel not ready" in session.status.error
+
+    assert await settle(lambda: session.status.state is State.CONNECTED, timeout=5)
+    assert await settle(lambda: (25.5, 121.5) in device.simulation.writes)
+
+
+async def test_a_stalled_write_is_treated_as_a_dropped_link(session, device, monkeypatch):
+    monkeypatch.setattr(engine, "WRITE_TIMEOUT", 0.05)
+    await session.connect("UDID-1")
+    device.simulation.write_delay = 10  # never returns on its own
+
+    session.push((25.5, 121.5))
+    assert await settle(lambda: session.status.reconnects == 1)
+    assert await settle(lambda: (25.5, 121.5) in device.simulation.writes)
+
+
+async def test_an_idle_session_keeps_the_location_alive(session, device, monkeypatch):
+    monkeypatch.setattr(engine, "KEEPALIVE_INTERVAL", 0.05)
+    await session.connect("UDID-1")
+    session.push((25.5, 121.5))
+    assert await settle(lambda: session.status.writes == 1)
+
+    # Re-sent while nothing new arrives, without counting as new writes.
+    assert await settle(lambda: len(device.simulation.writes) >= 3)
+    assert set(device.simulation.writes) == {(25.5, 121.5)}
+    assert session.status.writes == 1
+
+
+async def test_a_link_that_died_while_idle_is_noticed_and_restored(session, device, monkeypatch):
+    monkeypatch.setattr(engine, "KEEPALIVE_INTERVAL", 0.05)
+    await session.connect("UDID-1")
+    session.push((25.5, 121.5))
+    assert await settle(lambda: session.status.writes == 1)
+
+    device.simulation.fail_next = ConnectionResetError("peer went away")
+    assert await settle(lambda: session.status.reconnects == 1)
+    # The new channel is told where the device is supposed to be.
+    assert await settle(lambda: (25.5, 121.5) in device.simulation.writes)
+
+
+async def test_nothing_is_kept_alive_after_clearing(session, device, monkeypatch):
+    monkeypatch.setattr(engine, "KEEPALIVE_INTERVAL", 0.05)
+    await session.connect("UDID-1")
+    session.push((25.5, 121.5))
+    assert await settle(lambda: session.status.writes == 1)
+    await session.clear()
+
+    written = len(device.simulation.writes)
+    await asyncio.sleep(0.2)
+    assert len(device.simulation.writes) == written
+
+
+async def test_a_missing_disk_image_is_mounted_and_the_connect_goes_through(session, device, monkeypatch):
+    from pymobiledevice3.exceptions import InvalidServiceError
+
+    mounted = []
+
+    class ProviderNeedingImage(conftest.FakeProvider):
+        async def __aenter__(self):
+            if not mounted:
+                raise InvalidServiceError("com.apple.instruments.dtservicehub", "UDID-1", "26.6.1")
+            return self
+
+    async def fake_mount(rsd):
+        mounted.append(rsd)
+
+    monkeypatch.setattr(engine, "DvtProvider", ProviderNeedingImage)
+    monkeypatch.setattr(engine, "mount_developer_image", fake_mount)
+
+    await session.connect("UDID-1")
+    assert session.status.state is State.CONNECTED
+    assert mounted == [device.rsd]
+    # The tunnel is reopened so the freshly mounted service is visible.
+    assert device.opens == 2
 
 
 async def test_connect_without_a_tunnel_reports_and_raises(session, device):

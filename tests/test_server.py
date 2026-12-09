@@ -84,7 +84,7 @@ def test_devices_reports_whether_wifi_discovery_is_possible(monkeypatch):
     async def no_devices():
         return []
 
-    monkeypatch.setattr(engine, "get_tunneld_devices", no_devices)
+    monkeypatch.setattr(engine, "open_tunnels", no_devices)
     monkeypatch.setattr(engine, "STORE_PATH", engine.FilePath("/nonexistent/devices.json"))
 
     monkeypatch.setattr(server_module, "has_pair_record", lambda: False)

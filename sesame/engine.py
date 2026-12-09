@@ -27,10 +27,11 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path as FilePath
 
+from pymobiledevice3.exceptions import InvalidServiceError
 from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
 from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
 from pymobiledevice3.services.dvt.instruments.location_simulation import LocationSimulation
-from pymobiledevice3.tunneld.api import get_tunneld_device_by_udid, get_tunneld_devices
+from pymobiledevice3.tunneld.api import get_tunneld_device_by_udid, get_tunneld_tunnels
 
 from sesame.geo import LatLon, Path, offset
 
@@ -41,7 +42,22 @@ logger = logging.getLogger(__name__)
 # coalesces anyway, and a tighter loop only makes the channel more likely to stall.
 MIN_WRITE_INTERVAL = 0.1
 
+# Delays between reconnect attempts. The last one repeats for as long as the
+# device stays away: the session never gives up on its own, only a disconnect
+# (or connecting somewhere else) ends it.
 RECONNECT_BACKOFF = (0.5, 1.0, 2.0, 4.0, 8.0)
+
+# A DTX write that has not returned by now is a stalled channel, not a slow one.
+# Without a bound the writer waits on it forever while the status says connected.
+WRITE_TIMEOUT = 5.0
+# Each step of opening the link: tunnel lookup, DVT handshake, channel open.
+OPEN_TIMEOUT = 20.0
+# Mounting downloads the image and has it signed by Apple the first time.
+MOUNT_TIMEOUT = 180.0
+# With nothing new to send, the current coordinate is re-sent this often. A
+# link that died while idle is otherwise only noticed at the next move -- and
+# on iOS 17+ the device drops a simulated location once its channel is gone.
+KEEPALIVE_INTERVAL = 10.0
 
 
 class State(StrEnum):
@@ -131,6 +147,38 @@ def transport_of(interface: str | None) -> str:
     return "wifi"
 
 
+async def open_tunnels() -> list[RemoteServiceDiscoveryService]:
+    """A connected RSD for every tunnel tunneld holds, skipping any that fail.
+
+    pymobiledevice3's ``get_tunneld_devices`` abandons the whole listing when
+    one tunnel fails with anything but a timeout or a refused connection. A
+    tunnel whose interface has just gone away answers "no route to host",
+    which is enough to make every other device -- the one on the cable
+    included -- vanish from the picker with it.
+
+    :raises TunneldConnectionError: tunneld itself is not answering.
+    """
+    rsds: list[RemoteServiceDiscoveryService] = []
+    for entries in (await get_tunneld_tunnels()).values():
+        for entry in entries:
+            rsd = None
+            try:
+                rsd = RemoteServiceDiscoveryService(
+                    (entry["tunnel-address"], entry["tunnel-port"]),
+                    name=entry.get("interface"),
+                    auxiliary_metadata=entry.get("auxiliary-metadata"),
+                )
+                await rsd.connect()
+            except Exception as error:
+                logger.debug("skipping tunnel %s: %r", entry.get("interface"), error)
+                if rsd is not None:
+                    with contextlib.suppress(Exception):
+                        await rsd.close()
+                continue
+            rsds.append(rsd)
+    return rsds
+
+
 async def list_devices() -> list[dict]:
     """Devices tunneld currently has a tunnel for, plus ones seen before.
 
@@ -138,7 +186,7 @@ async def list_devices() -> list[dict]:
     ``online: False``, so a phone that has been connected once stays
     recognisable by name instead of vanishing from the picker.
     """
-    rsds = await get_tunneld_devices()
+    rsds = await open_tunnels()
     devices = []
     for rsd in rsds:
         try:
@@ -322,6 +370,29 @@ async def diagnose_wifi() -> dict:
     return {**detail, "ok": False, "code": "rotated-address"}
 
 
+async def mount_developer_image(provider: RemoteServiceDiscoveryService) -> None:
+    """Mount the Developer Disk Image, which DVT needs and a reboot removes.
+
+    Goes over the RSD tunnel rather than a usbmux lockdown: from iOS 27 the
+    image can only be installed that way, and it also works over Wi-Fi.
+    """
+    from pymobiledevice3.exceptions import AlreadyMountedError
+    from pymobiledevice3.services.mobile_image_mounter import auto_mount
+
+    with contextlib.suppress(AlreadyMountedError):
+        await auto_mount(provider)
+
+
+async def usb_udids() -> set[str]:
+    """Devices usbmuxd sees on the cable right now, whether or not tunneld does."""
+    from pymobiledevice3.usbmux import list_devices as list_mux_devices
+
+    try:
+        return {device.serial for device in await list_mux_devices() if device.connection_type == "USB"}
+    except Exception:
+        return set()
+
+
 class PairingError(RuntimeError):
     """Pairing could not produce a record Wi-Fi discovery can use.
 
@@ -468,20 +539,42 @@ class DeviceSession:
             await self._notify()
 
     async def _open(self, udid: str) -> None:
-        rsd = await get_tunneld_device_by_udid(udid)
+        await self._open_tunnel(udid)
+        try:
+            await self._open_dvt()
+        except InvalidServiceError:
+            # iOS 17+ offers the instruments service only while the Developer
+            # Disk Image is mounted, and every reboot unmounts it. The service
+            # list is fixed at the RSD handshake, so the tunnel is reopened to
+            # see what the mount just added.
+            logger.info("instruments service missing on %s; mounting the developer disk image", udid)
+            assert self._rsd is not None
+            await asyncio.wait_for(mount_developer_image(self._rsd), MOUNT_TIMEOUT)
+            await self._close_transport()
+            await self._open_tunnel(udid)
+            await self._open_dvt()
+
+        simulation = LocationSimulation(self._provider)
+        await asyncio.wait_for(simulation.__aenter__(), OPEN_TIMEOUT)
+        self._simulation = simulation
+
+    async def _open_tunnel(self, udid: str) -> None:
+        rsd = await asyncio.wait_for(get_tunneld_device_by_udid(udid), OPEN_TIMEOUT)
         if rsd is None:
-            raise RuntimeError(f"no tunnel for {udid}. Start one with: sudo pymobiledevice3 remote tunneld")
+            # tunneld either holds no tunnel for the device or holds one that no
+            # longer answers; from here the two are indistinguishable.
+            raise RuntimeError(
+                f"no tunnel for {udid} that answers. Unlock the phone and replug the cable; "
+                "if that does not help: sudo $(which sesame) daemon restart"
+            )
         self._rsd = rsd
         self.status.device_name = device_name(rsd)
         self.status.ios_version = rsd.product_version
 
-        provider = DvtProvider(rsd)
-        await provider.__aenter__()
+    async def _open_dvt(self) -> None:
+        provider = DvtProvider(self._rsd)
+        await asyncio.wait_for(provider.__aenter__(), OPEN_TIMEOUT)
         self._provider = provider
-
-        simulation = LocationSimulation(provider)
-        await simulation.__aenter__()
-        self._simulation = simulation
 
     async def _teardown(self) -> None:
         if self._writer is not None:
@@ -521,7 +614,14 @@ class DeviceSession:
     async def _writer_loop(self) -> None:
         last_write = 0.0
         while True:
-            await self._wakeup.wait()
+            keepalive = False
+            try:
+                await asyncio.wait_for(self._wakeup.wait(), KEEPALIVE_INTERVAL)
+            except TimeoutError:
+                if self._pending is None and self.status.location is not None:
+                    self._pending = self.status.location
+                    self._pending_heading = self.status.heading
+                    keepalive = True
             self._wakeup.clear()
 
             elapsed = time.monotonic() - last_write
@@ -541,13 +641,20 @@ class DeviceSession:
                 raise
             except Exception as error:
                 logger.warning("location write failed: %r", error)
-                # Keep the coordinate so it is replayed once the link is back.
-                self._pending = location
+                # Keep the coordinate so it is replayed once the link is back,
+                # unless something newer arrived while this one was failing.
+                if self._pending is None:
+                    self._pending = location
+                    self._pending_heading = heading
                 if not await self._reconnect():
                     return
                 continue
 
             last_write = time.monotonic()
+            if keepalive:
+                # Nothing changed for the interface; counting these would only
+                # make the write counter tick while the device stands still.
+                continue
             self.status.location = location
             self.status.heading = heading
             self.status.writes += 1
@@ -556,11 +663,13 @@ class DeviceSession:
     async def _write(self, location: LatLon) -> None:
         if self._simulation is None:
             raise RuntimeError("not connected")
-        await self._simulation.set(location[0], location[1])
+        await asyncio.wait_for(self._simulation.set(location[0], location[1]), WRITE_TIMEOUT)
 
     async def _reconnect(self) -> bool:
         """Rebuild the DVT channel in place, keeping the session alive.
 
+        Keeps trying for as long as the device stays away -- a phone that went
+        to sleep, roamed, or was unplugged for a moment comes back on its own.
         Returns ``False`` only when the session is being shut down, in which
         case the writer loop exits.
         """
@@ -571,7 +680,10 @@ class DeviceSession:
         self.status.state = State.RECONNECTING
         await self._notify()
 
-        for attempt, delay in enumerate(RECONNECT_BACKOFF, start=1):
+        attempt = 0
+        while not self._closing:
+            delay = RECONNECT_BACKOFF[min(attempt, len(RECONNECT_BACKOFF) - 1)]
+            attempt += 1
             await self._close_transport()
             await asyncio.sleep(delay)
             if self._closing:
@@ -589,10 +701,6 @@ class DeviceSession:
             self._wakeup.set()
             await self._notify()
             return True
-
-        self.status.state = State.ERROR
-        self.status.error = "device unreachable after repeated retries"
-        await self._notify()
         return False
 
     async def _notify(self) -> None:
@@ -660,6 +768,8 @@ class RouteRunner:
         self._task: asyncio.Task | None = None
         self._resume = asyncio.Event()
         self._resume.set()
+        # Paused by hold() rather than by the user, so release() may undo it.
+        self._held = False
         self.status = RouteStatus()
 
     async def start(
@@ -687,6 +797,7 @@ class RouteRunner:
         self._task = asyncio.create_task(self._run(), name="sesame-route")
 
     async def stop(self) -> None:
+        self._held = False
         if self._task is not None:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -696,14 +807,31 @@ class RouteRunner:
         self.status.paused = False
 
     def pause(self) -> None:
+        self._held = False
         if self.status.running:
             self.status.paused = True
             self._resume.clear()
 
     def resume(self) -> None:
+        self._held = False
         if self.status.running:
             self.status.paused = False
             self._resume.set()
+
+    def hold(self) -> None:
+        """Pause because the device link is down, not because the user asked.
+
+        Walking on while nothing reaches the device would make it jump ahead
+        by however far the route got in the meantime once the link is back.
+        """
+        if self.status.running and not self.status.paused:
+            self.pause()
+            self._held = True
+
+    def release(self) -> None:
+        """Undo :meth:`hold`; a pause the user chose is left alone."""
+        if self._held:
+            self.resume()
 
     def set_speed(self, speed_kmh: float) -> None:
         self.status.speed_kmh = max(0.0, speed_kmh)

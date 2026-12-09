@@ -185,3 +185,34 @@ async def test_a_route_that_dies_stops_claiming_to_run(connected, monkeypatch):
     monkeypatch.setattr(connected, "push", explode)
 
     assert await settle(lambda: not route.status.running, timeout=2)
+
+
+async def test_a_held_route_resumes_on_release(connected):
+    route = RouteRunner(connected, tick_hz=20)
+    await route.start([TAIPEI, NORTH], speed_kmh=5.0)
+    route.hold()
+    assert route.status.paused is True
+    route.release()
+    assert route.status.paused is False
+    await route.stop()
+
+
+async def test_release_leaves_a_pause_the_user_chose(connected):
+    route = RouteRunner(connected, tick_hz=20)
+    await route.start([TAIPEI, NORTH], speed_kmh=5.0)
+    route.pause()
+    # The link drops and comes back while the user has the route paused.
+    route.hold()
+    route.release()
+    assert route.status.paused is True
+    await route.stop()
+
+
+async def test_a_user_pause_during_a_hold_is_kept(connected):
+    route = RouteRunner(connected, tick_hz=20)
+    await route.start([TAIPEI, NORTH], speed_kmh=5.0)
+    route.hold()
+    route.pause()
+    route.release()
+    assert route.status.paused is True
+    await route.stop()

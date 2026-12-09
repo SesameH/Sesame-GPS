@@ -1,6 +1,9 @@
 [project]
 name = "sesame"
-version = "0.1.0"
+# Derived from git at build time, so every commit installs as a distinct version.
+# A fixed version made `pipx upgrade` report "already at latest" and skip every
+# change pushed since the first install.
+dynamic = ["version"]
 description = "iOS location simulation with a persistent DVT session and constant-speed route playback"
 readme = "README.md"
 license = "MIT"
@@ -8,7 +11,7 @@ authors = [{ name = "ShingHanHuang", email = "shuang85@usfca.edu" }]
 requires-python = ">=3.13"
 dependencies = [
     "fastapi>=0.115",
-    "pymobiledevice3>=11.1.5",
+    "pymobiledevice3>=11.72.1",
     "uvicorn[standard]>=0.32",
 ]
 
@@ -16,8 +19,15 @@ dependencies = [
 sesame = "sesame.__main__:main"
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling", "hatch-vcs"]
 build-backend = "hatchling.build"
+
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.version.raw-options]
+# Only for a build without git history, such as GitHub's "Download ZIP".
+fallback_version = "0.1.0"
 
 [tool.hatch.build.targets.wheel]
 packages = ["sesame"]

@@ -50,7 +50,17 @@ def test_ensure_tunneld_starts_it_and_waits(monkeypatch):
     monkeypatch.setattr(cli.subprocess, "run", lambda command, **kwargs: calls.append(command))
 
     assert cli.ensure_tunneld() is True
-    assert calls == [["sudo", "/fake/pymobiledevice3", "remote", "tunneld", "--daemonize"]]
+    assert calls == [
+        [
+            "sudo",
+            "/usr/bin/env",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "/fake/pymobiledevice3",
+            "remote",
+            "tunneld",
+            "--daemonize",
+        ]
+    ]
 
 
 def test_ensure_tunneld_reports_a_failed_launch(monkeypatch, capsys):
@@ -92,6 +102,8 @@ def test_daemon_install_writes_a_loadable_plist(monkeypatch, tmp_path):
         plist = plistlib.load(handle)
     assert plist["Label"] == cli.LAUNCHD_LABEL
     assert plist["ProgramArguments"] == ["/fake/pymobiledevice3", "remote", "tunneld"]
+    # Root writing __pycache__ into the user's install breaks their next upgrade.
+    assert plist["EnvironmentVariables"] == {"PYTHONDONTWRITEBYTECODE": "1"}
     assert plist["RunAtLoad"] is True
     assert plist["KeepAlive"] is True
     assert ["launchctl", "bootstrap", "system", str(plist_path)] in commands
@@ -433,6 +445,7 @@ def test_gui_sudo_shell_quotes_a_path_with_spaces(monkeypatch):
     # Unquoted, the shell inside `do shell script` splits the home directory
     # and never finds the executable.
     assert "'/Users/Peter Huang/bin/pymobiledevice3'" in script
+    assert "PYTHONDONTWRITEBYTECODE=1 " in script
     assert script.startswith("do shell script ")
     assert script.endswith(" with administrator privileges")
 

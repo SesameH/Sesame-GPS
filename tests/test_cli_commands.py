@@ -44,6 +44,23 @@ def test_daemon_restart_kills_then_starts(as_root, quiet_tunneld, monkeypatch):
     assert calls[1] == ["/fake/pymobiledevice3", "remote", "tunneld", "--daemonize"]
 
 
+def test_daemon_restart_lets_launchd_restart_its_own_daemon(as_root, quiet_tunneld, monkeypatch):
+    cli.LAUNCHD_PLIST.write_bytes(b"")
+    calls = []
+    states = iter([False, True])
+    monkeypatch.setattr(cli, "tunneld_is_up", lambda *a, **k: next(states, True))
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda command, **kwargs: calls.append(command) or subprocess.CompletedProcess(command, 0),
+    )
+    monkeypatch.setattr(cli.time, "monotonic", _ticking())
+
+    assert cli.daemon_restart() == 0
+    # A hand-started second copy would race KeepAlive for the port.
+    assert calls == [["launchctl", "kickstart", "-k", f"system/{cli.LAUNCHD_LABEL}"]]
+
+
 def test_daemon_restart_reports_a_daemon_that_never_returns(as_root, quiet_tunneld, monkeypatch, capsys):
     monkeypatch.setattr(cli, "tunneld_is_up", lambda *a, **k: False)
     monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: None)
@@ -370,7 +387,11 @@ def watchdog_world(monkeypatch, tmp_path):
     async def reachable():
         return {"UDID-1"}
 
+    async def nothing_on_the_cable():
+        return set()
+
     monkeypatch.setattr(cli, "discoverable_udids", lambda timeout=4.0: reachable())
+    monkeypatch.setattr(cli, "usb_udids", nothing_on_the_cable)
     restarts = []
     monkeypatch.setattr(cli, "daemon_restart", lambda: restarts.append(True) or 0)
     return monkeypatch, restarts
@@ -407,6 +428,22 @@ def test_watchdog_does_nothing_with_no_device_around(watchdog_world):
     # Holding no tunnels is correct when there is nothing to reach.
     assert cli.daemon_watchdog() == 0
     assert restarts == []
+
+
+def test_watchdog_restarts_for_a_phone_on_the_cable(watchdog_world):
+    monkeypatch, restarts = watchdog_world
+
+    async def nothing():
+        return set()
+
+    async def on_the_cable():
+        return {"UDID-1"}
+
+    # Nothing on the network, but usbmuxd sees the phone and tunneld does not.
+    monkeypatch.setattr(cli, "discoverable_udids", lambda timeout=4.0: nothing())
+    monkeypatch.setattr(cli, "usb_udids", on_the_cable)
+    assert cli.daemon_watchdog() == 0
+    assert restarts == [True]
 
 
 def test_watchdog_honours_its_cooldown(watchdog_world):
@@ -448,6 +485,7 @@ def test_install_adds_both_daemons(as_root, tmp_path, monkeypatch):
     with (tmp_path / "com.sesame.watchdog.plist").open("rb") as handle:
         plist = plistlib.load(handle)
     assert plist["ProgramArguments"] == [str(executable), "daemon", "watchdog"]
+    assert plist["EnvironmentVariables"] == {"PYTHONDONTWRITEBYTECODE": "1"}
     assert plist["StartInterval"] == cli.WATCHDOG_INTERVAL
     assert ["launchctl", "bootstrap", "system", str(tmp_path / "com.sesame.watchdog.plist")] in commands
 
@@ -527,8 +565,7 @@ def setup_world(monkeypatch, tmp_path):
     monkeypatch.setattr(
         cli.subprocess,
         "run",
-        lambda command, **kwargs: calls.append(command)
-        or subprocess.CompletedProcess(command, 0),
+        lambda command, **kwargs: calls.append(command) or subprocess.CompletedProcess(command, 0),
     )
     monkeypatch.setattr(cli, "app_build", lambda *a, **k: calls.append(["app_build"]) or 0)
     monkeypatch.setattr(cli.Path, "home", classmethod(lambda cls: tmp_path))
@@ -583,8 +620,46 @@ def test_setup_survives_no_cable(setup_world, capsys):
 
 def test_setup_reports_a_failed_daemon_install(setup_world, capsys):
     monkeypatch, _ = setup_world
-    monkeypatch.setattr(
-        cli.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 1)
-    )
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 1))
     assert cli.setup() == 1
     assert "daemon install" in capsys.readouterr().err
+
+
+def test_root_does_not_write_bytecode_into_the_install(monkeypatch):
+    import sesame
+
+    monkeypatch.setattr(sesame.sys, "dont_write_bytecode", False)
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+
+    monkeypatch.setattr(sesame.os, "geteuid", lambda: 501)
+    sesame._no_bytecode_as_root()
+    assert sesame.sys.dont_write_bytecode is False
+    assert "PYTHONDONTWRITEBYTECODE" not in sesame.os.environ
+
+    monkeypatch.setattr(sesame.os, "geteuid", lambda: 0)
+    sesame._no_bytecode_as_root()
+    assert sesame.sys.dont_write_bytecode is True
+    # Inherited by the tunneld that daemon restart / daemon start launch.
+    assert sesame.os.environ["PYTHONDONTWRITEBYTECODE"] == "1"
+
+
+@pytest.mark.parametrize(
+    ("package_version", "expected"),
+    [
+        ("0.1.1.dev142+g9e6b07c", "0.1.1"),
+        ("0.1.1.dev142+g9e6b07c.d20261208", "0.1.1"),
+        ("1.2.0", "1.2.0"),
+        ("0.0.0", "0.0.0"),
+        ("garbage", "0"),
+    ],
+)
+def test_bundle_version_is_what_macos_accepts(package_version, expected):
+    assert cli.bundle_version(package_version) == expected
+
+
+def test_version_flag_names_the_build(monkeypatch, capsys):
+    monkeypatch.setattr(cli.sys, "argv", ["sesame", "--version"])
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main()
+    assert exit_info.value.code == 0
+    assert capsys.readouterr().out.strip() == f"sesame {cli.__version__}"

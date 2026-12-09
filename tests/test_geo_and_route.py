@@ -186,7 +186,7 @@ async def test_list_devices_names_and_labels_transport(store, monkeypatch):
     async def fake_tunneld_devices():
         return [rsd]
 
-    monkeypatch.setattr(engine, "get_tunneld_devices", fake_tunneld_devices)
+    monkeypatch.setattr(engine, "open_tunnels", fake_tunneld_devices)
     devices = await engine.list_devices()
 
     assert devices == [
@@ -202,6 +202,48 @@ async def test_list_devices_names_and_labels_transport(store, monkeypatch):
     assert rsd.closed
 
 
+async def test_open_tunnels_skips_a_tunnel_that_fails_instead_of_dropping_all(monkeypatch):
+    connected = []
+
+    class FakeRemote:
+        def __init__(self, address, name=None, auxiliary_metadata=None):
+            self.name = name
+            self.closed = False
+
+        async def connect(self):
+            if self.name == "stale":
+                # A tunnel whose interface is gone; not a ConnectionError.
+                raise OSError(65, "No route to host")
+            connected.append(self.name)
+
+        async def close(self):
+            self.closed = True
+
+    async def fake_tunnels():
+        return {
+            "UDID-1": [{"tunnel-address": "fd00::1", "tunnel-port": 1, "interface": "stale"}],
+            "UDID-2": [{"tunnel-address": "fd00::2", "tunnel-port": 2, "interface": "usbmux-UDID-2-USB"}],
+        }
+
+    monkeypatch.setattr(engine, "get_tunneld_tunnels", fake_tunnels)
+    monkeypatch.setattr(engine, "RemoteServiceDiscoveryService", FakeRemote)
+
+    rsds = await engine.open_tunnels()
+    assert [rsd.name for rsd in rsds] == ["usbmux-UDID-2-USB"]
+    assert connected == ["usbmux-UDID-2-USB"]
+
+
+async def test_open_tunnels_still_reports_an_unreachable_tunneld(monkeypatch):
+    from pymobiledevice3.exceptions import TunneldConnectionError
+
+    async def unreachable():
+        raise TunneldConnectionError()
+
+    monkeypatch.setattr(engine, "get_tunneld_tunnels", unreachable)
+    with pytest.raises(TunneldConnectionError):
+        await engine.open_tunnels()
+
+
 async def test_list_devices_prefers_usb_over_wifi_for_one_device(store, monkeypatch):
     over_wifi = FakeRsd("UDID-1", name="mobdev2-UDID-1-192.168.1.9", all_values={"DeviceName": "測試機"})
     over_usb = FakeRsd("UDID-1", name="usbmux-UDID-1-USB", all_values={"DeviceName": "測試機"})
@@ -209,7 +251,7 @@ async def test_list_devices_prefers_usb_over_wifi_for_one_device(store, monkeypa
     async def fake_tunneld_devices():
         return [over_wifi, over_usb]
 
-    monkeypatch.setattr(engine, "get_tunneld_devices", fake_tunneld_devices)
+    monkeypatch.setattr(engine, "open_tunnels", fake_tunneld_devices)
     devices = await engine.list_devices()
     assert len(devices) == 1
     assert devices[0]["transport"] == "usb"
@@ -224,10 +266,10 @@ async def test_remembered_devices_survive_going_offline(store, monkeypatch):
     async def without_device():
         return []
 
-    monkeypatch.setattr(engine, "get_tunneld_devices", with_device)
+    monkeypatch.setattr(engine, "open_tunnels", with_device)
     await engine.list_devices()
 
-    monkeypatch.setattr(engine, "get_tunneld_devices", without_device)
+    monkeypatch.setattr(engine, "open_tunnels", without_device)
     devices = await engine.list_devices()
 
     assert len(devices) == 1
@@ -242,7 +284,7 @@ async def test_online_device_is_not_duplicated_by_its_stored_copy(store, monkeyp
     async def fake_tunneld_devices():
         return [seen]
 
-    monkeypatch.setattr(engine, "get_tunneld_devices", fake_tunneld_devices)
+    monkeypatch.setattr(engine, "open_tunnels", fake_tunneld_devices)
     await engine.list_devices()
     devices = await engine.list_devices()
     assert [device["udid"] for device in devices] == ["UDID-1"]

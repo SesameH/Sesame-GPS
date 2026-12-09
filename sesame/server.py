@@ -13,6 +13,7 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from sesame import engine
 from sesame.engine import (
     DeviceSession,
     PairingError,
@@ -113,10 +114,16 @@ def create_app(on_idle: Callable[[], None] | None = None) -> FastAPI:
     idle_timer: asyncio.Task | None = None
 
     async def publish() -> None:
-        # A session that has given up cannot move anything, so a route left
+        # A session that failed to open cannot move anything, so a route left
         # running would keep reporting progress that reaches no device.
         if session.status.state is State.ERROR and route.status.running:
             await route.stop()
+        # While the link is being rebuilt the route waits for it, then carries
+        # on from the same spot instead of jumping ahead.
+        elif session.status.state is State.RECONNECTING:
+            route.hold()
+        elif session.status.state is State.CONNECTED:
+            route.release()
         await broadcaster.send(snapshot())
 
     session = DeviceSession(on_change=publish)
@@ -205,18 +212,26 @@ def create_app(on_idle: Callable[[], None] | None = None) -> FastAPI:
 
     @app.post("/api/mount")
     async def mount() -> dict:
-        """Mount the Developer Disk Image, needed once per boot on iOS 17+."""
-        from pymobiledevice3.lockdown import create_using_usbmux
-        from pymobiledevice3.services.mobile_image_mounter import auto_mount
+        """Mount the Developer Disk Image, needed once per boot on iOS 17+.
 
+        Connecting already does this when it finds the image missing; this is
+        for doing it by hand.
+        """
         udid = session.status.udid
         if udid is None:
             raise HTTPException(status_code=409, detail="connect a device first")
+        rsd = None
         try:
-            lockdown = await create_using_usbmux(serial=udid)
-            await auto_mount(lockdown)
+            rsd = await engine.get_tunneld_device_by_udid(udid)
+            if rsd is None:
+                raise RuntimeError(f"no tunnel for {udid}")
+            await engine.mount_developer_image(rsd)
         except Exception as error:
             raise HTTPException(status_code=502, detail=f"{type(error).__name__}: {error}") from error
+        finally:
+            if rsd is not None:
+                with contextlib.suppress(Exception):
+                    await rsd.close()
         return {"mounted": True}
 
     @app.post("/api/location")
