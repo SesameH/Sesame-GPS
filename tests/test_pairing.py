@@ -180,3 +180,114 @@ def test_device_properties_without_a_handshake():
         peer_info = None
 
     assert engine.device_properties(Bare()) == {}
+
+
+# -- RemotePairing records ---------------------------------------------------
+
+
+@pytest.fixture
+def remote_records(tmp_path, monkeypatch):
+    import pymobiledevice3.pair_records as pair_records_module
+
+    monkeypatch.setattr(pair_records_module, "get_home_folder", lambda: tmp_path)
+    return tmp_path
+
+
+def test_records_report_whether_wifi_can_use_them(remote_records):
+    (remote_records / "remote_OLD.plist").write_bytes(plistlib.dumps({"public_key": b"k"}))
+    (remote_records / "remote_NEW.plist").write_bytes(
+        plistlib.dumps({"public_key": b"k", "peer_alt_irk": b"i"})
+    )
+    (remote_records / "OLD.plist").write_bytes(plistlib.dumps({"WiFiMACAddress": "aa:bb"}))  # lockdown record
+
+    assert engine.remote_pair_records() == {
+        "OLD": (remote_records / "remote_OLD.plist", False),
+        "NEW": (remote_records / "remote_NEW.plist", True),
+    }
+
+
+def test_the_backup_is_never_read_as_a_record(remote_records):
+    # pymobiledevice3 globs remote_*; a backup named that way would come back as a record.
+    (remote_records / "stale-remote_UDID-1.bak").write_bytes(plistlib.dumps({"public_key": b"old"}))
+    assert engine.remote_pair_records() == {}
+
+
+@pytest.fixture
+def usb_pairing(remote_records, monkeypatch):
+    """A device on the cable that pairs when asked; ``behaviour`` decides how."""
+    import pymobiledevice3.lockdown as lockdown_module
+    import pymobiledevice3.remote.tunnel_service as tunnel_module
+    from pymobiledevice3.exceptions import RemotePairingCompletedError
+
+    state = {"behaviour": "pairs", "autopair": None, "record": remote_records / "remote_UDID-1.plist"}
+
+    class FakeLockdown:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+    async def fake_create_using_usbmux(serial=None, autopair=True, **kwargs):
+        state["autopair"] = autopair
+        return FakeLockdown()
+
+    class FakeService:
+        @classmethod
+        async def create(cls, lockdown):
+            return cls()
+
+        async def connect(self, autopair=True):
+            if state["behaviour"] == "fails":
+                raise ConnectionError("device is locked")
+            record = {"public_key": b"new"}
+            if state["behaviour"] == "pairs":
+                record["peer_alt_irk"] = b"irk"
+            state["record"].write_bytes(plistlib.dumps(record))
+            raise RemotePairingCompletedError()
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(lockdown_module, "create_using_usbmux", fake_create_using_usbmux)
+    monkeypatch.setattr(tunnel_module, "RemotePairingLockdownService", FakeService)
+    return state
+
+
+async def test_pairing_replaces_a_stale_record(remote_records, usb_pairing):
+    usb_pairing["record"].write_bytes(plistlib.dumps({"public_key": b"old"}))
+
+    await engine.pair_for_wifi("UDID-1")
+
+    assert plistlib.loads(usb_pairing["record"].read_bytes())["peer_alt_irk"] == b"irk"
+    # No leftover backup, and never a Trust prompt from a background job.
+    assert sorted(path.name for path in remote_records.iterdir()) == ["remote_UDID-1.plist"]
+    assert usb_pairing["autopair"] is False
+
+
+async def test_pairing_writes_a_record_where_there_was_none(remote_records, usb_pairing):
+    await engine.pair_for_wifi("UDID-1")
+    assert engine.remote_pair_records() == {"UDID-1": (usb_pairing["record"], True)}
+
+
+async def test_a_failed_pairing_puts_the_old_record_back(remote_records, usb_pairing):
+    usb_pairing["record"].write_bytes(plistlib.dumps({"public_key": b"old"}))
+    usb_pairing["behaviour"] = "fails"
+
+    with pytest.raises(ConnectionError):
+        await engine.pair_for_wifi("UDID-1")
+    assert plistlib.loads(usb_pairing["record"].read_bytes()) == {"public_key": b"old"}
+    assert sorted(path.name for path in remote_records.iterdir()) == ["remote_UDID-1.plist"]
+
+
+async def test_a_failed_pairing_with_no_record_leaves_none(remote_records, usb_pairing):
+    usb_pairing["behaviour"] = "fails"
+    with pytest.raises(ConnectionError):
+        await engine.pair_for_wifi("UDID-1")
+    assert list(remote_records.iterdir()) == []
+
+
+async def test_a_pairing_that_still_gives_no_alt_irk_says_so(remote_records, usb_pairing):
+    usb_pairing["behaviour"] = "pairs-without-irk"
+    with pytest.raises(RuntimeError, match="altIRK"):
+        await engine.pair_for_wifi("UDID-1")

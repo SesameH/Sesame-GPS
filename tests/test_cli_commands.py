@@ -419,6 +419,9 @@ def watchdog_world(monkeypatch, tmp_path):
 
     monkeypatch.setattr(cli, "discoverable_udids", lambda timeout=4.0: reachable())
     monkeypatch.setattr(cli, "usb_udids", nothing_on_the_cable)
+    # The real one reads whatever pairing records this machine has.
+    monkeypatch.setattr(cli, "remote_pair_records", dict)
+    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
     restarts = []
     monkeypatch.setattr(cli, "daemon_restart", lambda: restarts.append(True) or 0)
     return monkeypatch, restarts
@@ -433,6 +436,24 @@ def test_watchdog_restarts_a_stuck_daemon(watchdog_world):
 def test_watchdog_leaves_a_working_daemon_alone(watchdog_world):
     monkeypatch, restarts = watchdog_world
     monkeypatch.setattr(cli, "tunneld_tunnel_count", lambda: 1)
+    assert cli.daemon_watchdog() == 0
+    assert restarts == []
+
+
+def test_watchdog_does_not_restart_a_daemon_too_busy_to_answer(watchdog_world):
+    monkeypatch, restarts = watchdog_world
+    # Could not tell how many tunnels it holds. Restarting on a guess is what
+    # used to kill working tunnels every time tunneld was slow to answer.
+    monkeypatch.setattr(cli, "tunneld_tunnel_count", lambda: None)
+    assert cli.daemon_watchdog() == 0
+    assert restarts == []
+
+
+def test_watchdog_gives_a_new_tunnel_time_to_appear(watchdog_world):
+    monkeypatch, restarts = watchdog_world
+    # Nothing yet on the first look; the tunnel is up by the second.
+    counts = iter([0, 1])
+    monkeypatch.setattr(cli, "tunneld_tunnel_count", lambda: next(counts))
     assert cli.daemon_watchdog() == 0
     assert restarts == []
 
@@ -690,3 +711,95 @@ def test_version_flag_names_the_build(monkeypatch, capsys):
         cli.main()
     assert exit_info.value.code == 0
     assert capsys.readouterr().out.strip() == f"sesame {cli.__version__}"
+
+
+# -- RemotePairing records for Wi-Fi --------------------------------------------
+
+
+@pytest.fixture
+def pairing_world(watchdog_world, tmp_path):
+    """A watchdog with one phone on the cable whose record Wi-Fi cannot use."""
+    monkeypatch, _ = watchdog_world
+    records = {"UDID-1": (tmp_path / "remote_UDID-1.plist", False)}
+    paired = []
+
+    async def on_the_cable():
+        return {"UDID-1"}
+
+    async def fake_pair(udid):
+        paired.append(udid)
+        records[udid] = (tmp_path / f"remote_{udid}.plist", True)
+
+    monkeypatch.setattr(cli, "remote_pair_records", lambda: dict(records))
+    monkeypatch.setattr(cli, "usb_udids", on_the_cable)
+    monkeypatch.setattr(cli, "pair_for_wifi", fake_pair)
+    monkeypatch.setattr(cli, "tunneld_tunnel_count", lambda: 1)  # tunneld is fine
+    return monkeypatch, records, paired
+
+
+def test_watchdog_pairs_a_phone_on_the_cable_whose_record_is_stale(pairing_world):
+    _, _, paired = pairing_world
+    assert cli.daemon_watchdog() == 0
+    # Even with tunneld healthy: the phone is on the cable exactly then.
+    assert paired == ["UDID-1"]
+    assert cli.read_watchdog_status()["staleRemotePairings"] == []
+
+
+def test_watchdog_pairs_a_phone_on_the_cable_with_no_record_at_all(pairing_world):
+    _, records, paired = pairing_world
+    records.clear()
+    cli.daemon_watchdog()
+    assert paired == ["UDID-1"]
+
+
+def test_watchdog_leaves_a_usable_record_alone(pairing_world):
+    _, records, paired = pairing_world
+    records["UDID-1"] = (records["UDID-1"][0], True)
+    cli.daemon_watchdog()
+    assert paired == []
+
+
+def test_watchdog_leaves_a_stale_record_for_doctor_when_the_phone_is_away(pairing_world):
+    monkeypatch, _, paired = pairing_world
+
+    async def nothing():
+        return set()
+
+    monkeypatch.setattr(cli, "usb_udids", nothing)
+    cli.daemon_watchdog()
+    assert paired == []
+    assert cli.read_watchdog_status()["staleRemotePairings"] == ["UDID-1"]
+
+
+def test_watchdog_does_not_retry_a_failing_pairing_every_pass(pairing_world):
+    monkeypatch, _, _ = pairing_world
+    attempts = []
+
+    async def locked_phone(udid):
+        attempts.append(udid)
+        raise RuntimeError("device is locked")
+
+    monkeypatch.setattr(cli, "pair_for_wifi", locked_phone)
+    cli.daemon_watchdog()
+    cli.daemon_watchdog()
+    assert attempts == ["UDID-1"]
+
+    later = cli.time.time() + cli.REPAIR_COOLDOWN + 1
+    monkeypatch.setattr(cli.time, "time", lambda: later)
+    cli.daemon_watchdog()
+    assert attempts == ["UDID-1", "UDID-1"]
+
+
+def test_doctor_reports_a_stale_pairing_the_watchdog_found(doctor_world, capsys):
+    cli.WATCHDOG_STATUS.write_text('{"staleRemotePairings": ["UDID-1"]}')
+    assert cli.doctor() == 1
+    out = capsys.readouterr().out
+    assert "UDID-1" in out
+    assert "USB" in out
+
+
+def test_uninstall_forgets_what_the_watchdog_found(as_root, monkeypatch):
+    cli.WATCHDOG_STATUS.write_text("{}")
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: None)
+    assert cli.daemon_uninstall() == 0
+    assert not cli.WATCHDOG_STATUS.exists()

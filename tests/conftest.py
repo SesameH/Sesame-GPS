@@ -104,7 +104,7 @@ def device(monkeypatch):
         handle.simulations.append(simulation)
         return simulation
 
-    monkeypatch.setattr(engine, "get_tunneld_device_by_udid", fake_lookup)
+    monkeypatch.setattr(engine, "connect_tunnel", fake_lookup)
     monkeypatch.setattr(engine, "DvtProvider", FakeProvider)
     monkeypatch.setattr(engine, "LocationSimulation", fake_simulation)
     # Keep reconnect backoff from dominating the test run.
@@ -137,3 +137,4 @@ def never_touch_real_launch_daemons(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(cli, "LAUNCHD_PLIST", sandbox / f"{cli.LAUNCHD_LABEL}.plist")
     monkeypatch.setattr(cli, "WATCHDOG_PLIST", sandbox / f"{cli.WATCHDOG_LABEL}.plist")
     monkeypatch.setattr(cli, "WATCHDOG_STAMP", sandbox / "watchdog.stamp")
+    monkeypatch.setattr(cli, "WATCHDOG_STATUS", sandbox / "watchdog.json")

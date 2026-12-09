@@ -206,6 +206,11 @@ sesame pair
 This is not the same as "Trust This Computer". Without it the device works perfectly over the
 cable and is never found over Wi-Fi. Afterwards you can unplug.
 
+With the daemon installed, the watchdog also takes care of the second record Wi-Fi needs (the
+RemotePairing one tunneld keeps for itself): any phone left plugged in and unlocked for a minute
+or two gets one, with no prompt on the phone. That includes replacing records written by older
+versions, which Wi-Fi cannot match — `sesame doctor` lists any phone still waiting for this.
+
 A locked phone may not be found; unlock it and rescan. Devices you have seen before stay in the
 list while offline, marked as such.
 

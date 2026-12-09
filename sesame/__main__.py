@@ -27,7 +27,14 @@ import uvicorn
 from pymobiledevice3.tunneld.api import TUNNELD_DEFAULT_ADDRESS
 
 from sesame import __version__
-from sesame.engine import discoverable_udids, pair_record_folder, tunneld_tunnel_count, usb_udids
+from sesame.engine import (
+    discoverable_udids,
+    pair_for_wifi,
+    pair_record_folder,
+    remote_pair_records,
+    tunneld_tunnel_count,
+    usb_udids,
+)
 from sesame.server import create_app
 
 LAUNCHD_LABEL = "com.sesame.tunneld"
@@ -42,6 +49,14 @@ WATCHDOG_INTERVAL = 60
 # a tighter loop would just churn.
 WATCHDOG_COOLDOWN = 300
 WATCHDOG_STAMP = Path("/var/tmp/sesame-watchdog.stamp")
+# What the watchdog found on its last pass. It runs as root and sees root's
+# pairing records, which doctor -- run as the user -- cannot read itself.
+WATCHDOG_STATUS = Path("/var/tmp/sesame-watchdog.json")
+# How often one phone's stale pairing record is retried. Short, because the
+# usual reason it fails is a locked phone that is about to be unlocked.
+REPAIR_COOLDOWN = 120
+# How long a "no tunnels" finding has to hold before it counts as stuck.
+WATCHDOG_CONFIRM_SECONDS = 10
 
 # Every Python process sesame starts as root runs out of the user's own install;
 # see sesame._no_bytecode_as_root for why it must not write bytecode there.
@@ -335,6 +350,58 @@ def _restarted_recently() -> bool:
     return age < WATCHDOG_COOLDOWN
 
 
+def read_watchdog_status() -> dict:
+    try:
+        data = json.loads(WATCHDOG_STATUS.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def ensure_wifi_pairings() -> None:
+    """Give every phone on the cable a RemotePairing record Wi-Fi can use.
+
+    tunneld finds phones over Wi-Fi by those records, and nothing else ever
+    writes them where it looks -- root's home, since it runs as root. A record
+    from older pymobiledevice3 is no better than none. Plugging the phone in is
+    all it takes: the next pass pairs it, without a prompt. Records still
+    stale afterwards are written down for doctor.
+    """
+    records = remote_pair_records()
+    usable = {udid for udid, (_, ok) in records.items() if ok}
+    attempts = read_watchdog_status().get("repairAttempts", {})
+    now = time.time()
+    for udid in sorted(asyncio.run(usb_udids()) - usable):
+        if now - attempts.get(udid, 0) < REPAIR_COOLDOWN:
+            continue
+        attempts[udid] = now
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            asyncio.run(pair_for_wifi(udid))
+        except Exception as error:
+            print(f"{stamp} could not pair {udid} for Wi-Fi: {type(error).__name__}: {error}", flush=True)
+        else:
+            print(f"{stamp} paired {udid} for Wi-Fi", flush=True)
+
+    records = remote_pair_records()
+    usable = {udid for udid, (_, ok) in records.items() if ok}
+    status = {
+        "checkedAt": datetime.now().isoformat(timespec="seconds"),
+        "staleRemotePairings": sorted(udid for udid, (_, ok) in records.items() if not ok),
+        "repairAttempts": {udid: when for udid, when in attempts.items() if udid not in usable},
+    }
+    with contextlib.suppress(OSError):
+        WATCHDOG_STATUS.write_text(json.dumps(status))
+        WATCHDOG_STATUS.chmod(0o644)
+
+
+def _holds_tunnels_or_cannot_tell() -> bool:
+    # Restarting kills every tunnel tunneld holds, so it needs a definite zero:
+    # a daemon too busy to answer in time is not a daemon holding nothing.
+    count = tunneld_tunnel_count()
+    return count is None or count > 0
+
+
 def daemon_watchdog() -> int:
     """One pass of the stuck-daemon check, run by launchd rather than by hand.
 
@@ -343,10 +410,17 @@ def daemon_watchdog() -> int:
     reachable. Restarting is the only way out, and noticing needs to happen
     without a person watching.
     """
+    # First, and regardless of how tunneld is doing: the phone is most likely
+    # on the cable exactly when tunneld is fine, holding a USB tunnel for it.
+    try:
+        ensure_wifi_pairings()
+    except Exception as error:
+        print(f"pairing check failed: {type(error).__name__}: {error}", flush=True)
+
     if not tunneld_is_up():
         return 0  # KeepAlive covers a daemon that actually died
-    if tunneld_tunnel_count():
-        return 0  # working
+    if _holds_tunnels_or_cannot_tell():
+        return 0
     if _restarted_recently():
         return 0
     # The cable is checked first: it is instant, where browsing the network
@@ -355,6 +429,11 @@ def daemon_watchdog() -> int:
     reachable = asyncio.run(usb_udids()) or asyncio.run(discoverable_udids())
     if not reachable:
         return 0  # nothing to reach, so nothing is wrong
+    # A phone plugged in a moment ago is reachable before tunneld has finished
+    # building its tunnel. Stuck means still nothing after giving it time.
+    time.sleep(WATCHDOG_CONFIRM_SECONDS)
+    if _holds_tunnels_or_cannot_tell():
+        return 0
 
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     print(
@@ -375,6 +454,9 @@ def daemon_uninstall() -> int:
     for label, plist in ((LAUNCHD_LABEL, LAUNCHD_PLIST), (WATCHDOG_LABEL, WATCHDOG_PLIST)):
         subprocess.run(["launchctl", "bootout", f"system/{label}"], capture_output=True, check=False)
         plist.unlink(missing_ok=True)
+    # Left behind, doctor would keep reporting what a watchdog that no longer
+    # runs found long ago.
+    WATCHDOG_STATUS.unlink(missing_ok=True)
     print(f"已移除 {LAUNCHD_LABEL} 與 {WATCHDOG_LABEL}。")
     return 0
 
@@ -421,6 +503,11 @@ def doctor() -> int:
     else:
         print("· LaunchDaemon 未安裝：Mac 每次重開機都要重新授權一次")
         print("  裝起來就不用再輸密碼：sudo sesame daemon install")
+
+    for udid in read_watchdog_status().get("staleRemotePairings", []):
+        problems += 1
+        print(f"✗ {udid} 的 WiFi 配對記錄是舊格式，WiFi 永遠對不上它")
+        print("  插上 USB 並解鎖手機，看門狗一兩分鐘內會自動重新配對（不會跳信任視窗）")
 
     tunnels = tunneld_tunnel_count()
     if tunnels is not None:

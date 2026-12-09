@@ -219,13 +219,13 @@ async def test_open_tunnels_skips_a_tunnel_that_fails_instead_of_dropping_all(mo
         async def close(self):
             self.closed = True
 
-    async def fake_tunnels():
+    def fake_tunnels():
         return {
             "UDID-1": [{"tunnel-address": "fd00::1", "tunnel-port": 1, "interface": "stale"}],
             "UDID-2": [{"tunnel-address": "fd00::2", "tunnel-port": 2, "interface": "usbmux-UDID-2-USB"}],
         }
 
-    monkeypatch.setattr(engine, "get_tunneld_tunnels", fake_tunnels)
+    monkeypatch.setattr(engine, "list_tunnels", fake_tunnels)
     monkeypatch.setattr(engine, "RemoteServiceDiscoveryService", FakeRemote)
 
     rsds = await engine.open_tunnels()
@@ -236,10 +236,10 @@ async def test_open_tunnels_skips_a_tunnel_that_fails_instead_of_dropping_all(mo
 async def test_open_tunnels_still_reports_an_unreachable_tunneld(monkeypatch):
     from pymobiledevice3.exceptions import TunneldConnectionError
 
-    async def unreachable():
+    def unreachable():
         raise TunneldConnectionError()
 
-    monkeypatch.setattr(engine, "get_tunneld_tunnels", unreachable)
+    monkeypatch.setattr(engine, "list_tunnels", unreachable)
     with pytest.raises(TunneldConnectionError):
         await engine.open_tunnels()
 
@@ -489,21 +489,84 @@ async def test_diagnose_does_not_blame_the_daemon_when_it_holds_tunnels(offline_
 
 
 def test_tunneld_tunnel_count_is_none_when_unreachable(monkeypatch):
-    import pymobiledevice3.tunneld.api as api
+    from pymobiledevice3.exceptions import TunneldConnectionError
 
     def unreachable():
-        raise OSError("connection refused")
+        raise TunneldConnectionError()
 
-    monkeypatch.setattr(api, "_list_tunnels", unreachable)
+    monkeypatch.setattr(engine, "list_tunnels", unreachable)
     assert engine.tunneld_tunnel_count() is None
 
 
 def test_tunneld_tunnel_count_sums_every_interface(monkeypatch):
-    import pymobiledevice3.tunneld.api as api
-
     # One device advertised on two interfaces still counts as two tunnels.
-    monkeypatch.setattr(api, "_list_tunnels", lambda: {"UDID-1": [{}, {}], "UDID-2": [{}]})
+    monkeypatch.setattr(engine, "list_tunnels", lambda: {"UDID-1": [{}, {}], "UDID-2": [{}]})
     assert engine.tunneld_tunnel_count() == 3
+
+
+def test_a_slow_tunneld_is_given_longer_than_pymobiledevice3_allows(monkeypatch):
+    seen = {}
+
+    class Answer:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def read(self, *_):
+            return b'{"UDID-1": []}'
+
+    def fake_urlopen(url, timeout):
+        seen["timeout"] = timeout
+        return Answer()
+
+    monkeypatch.setattr(engine.urllib.request, "urlopen", fake_urlopen)
+    assert engine.list_tunnels() == {"UDID-1": []}
+    # pymobiledevice3 waits 5 s; tunneld has been measured taking over 10.
+    assert seen["timeout"] >= 10
+
+
+def test_an_unanswering_tunneld_is_reported_as_such(monkeypatch):
+    from pymobiledevice3.exceptions import TunneldConnectionError
+
+    def timed_out(url, timeout):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(engine.urllib.request, "urlopen", timed_out)
+    with pytest.raises(TunneldConnectionError):
+        engine.list_tunnels()
+
+
+async def test_connect_tunnel_prefers_the_cable(monkeypatch):
+    tried = []
+
+    class FakeRemote:
+        def __init__(self, address, name=None, auxiliary_metadata=None):
+            self.name = name
+
+        async def connect(self):
+            tried.append(self.name)
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(
+        engine,
+        "list_tunnels",
+        lambda: {
+            "UDID-1": [
+                {"tunnel-address": "fd00::1", "tunnel-port": 1, "interface": "mobdev2-UDID-1-192.168.1.9"},
+                {"tunnel-address": "fd00::2", "tunnel-port": 2, "interface": "usbmux-UDID-1-USB"},
+            ]
+        },
+    )
+    monkeypatch.setattr(engine, "RemoteServiceDiscoveryService", FakeRemote)
+
+    rsd = await engine.connect_tunnel("UDID-1")
+    assert rsd.name == "usbmux-UDID-1-USB"
+    assert tried == ["usbmux-UDID-1-USB"]
+    assert await engine.connect_tunnel("UDID-2") is None
 
 
 async def test_diagnose_is_satisfied_by_a_working_tunnel(offline_network):

@@ -21,17 +21,18 @@ import math
 import plistlib
 import random
 import time
+import urllib.request
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path as FilePath
 
-from pymobiledevice3.exceptions import InvalidServiceError
+from pymobiledevice3.exceptions import InvalidServiceError, TunneldConnectionError
 from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
 from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
 from pymobiledevice3.services.dvt.instruments.location_simulation import LocationSimulation
-from pymobiledevice3.tunneld.api import get_tunneld_device_by_udid, get_tunneld_tunnels
+from pymobiledevice3.tunneld.api import TUNNELD_DEFAULT_ADDRESS
 
 from sesame.geo import LatLon, Path, offset
 
@@ -58,6 +59,10 @@ MOUNT_TIMEOUT = 180.0
 # link that died while idle is otherwise only noticed at the next move -- and
 # on iOS 17+ the device drops a simulated location once its channel is gone.
 KEEPALIVE_INTERVAL = 10.0
+# tunneld enumerates its tunnels to answer, which has been measured at anywhere
+# from 2.5 to over 10 seconds on a busy machine. pymobiledevice3 gives up after
+# 5, and a daemon that is merely slow then reads as one holding no tunnels.
+TUNNELD_TIMEOUT = 12.0
 
 
 class State(StrEnum):
@@ -147,6 +152,39 @@ def transport_of(interface: str | None) -> str:
     return "wifi"
 
 
+def list_tunnels(timeout: float = TUNNELD_TIMEOUT) -> dict[str, list[dict]]:
+    """tunneld's table of tunnels, by UDID, without connecting to any of them.
+
+    :raises TunneldConnectionError: tunneld did not answer in time.
+    """
+    host, port = TUNNELD_DEFAULT_ADDRESS
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/", timeout=timeout) as response:
+            tunnels = json.load(response)
+    except (OSError, ValueError) as error:
+        raise TunneldConnectionError() from error
+    return tunnels if isinstance(tunnels, dict) else {}
+
+
+async def _connect_entry(entry: dict) -> RemoteServiceDiscoveryService | None:
+    """An RSD connection over one tunnel tunneld listed, or None if it does not answer."""
+    rsd = None
+    try:
+        rsd = RemoteServiceDiscoveryService(
+            (entry["tunnel-address"], entry["tunnel-port"]),
+            name=entry.get("interface"),
+            auxiliary_metadata=entry.get("auxiliary-metadata"),
+        )
+        await rsd.connect()
+    except Exception as error:
+        logger.debug("skipping tunnel %s: %r", entry.get("interface"), error)
+        if rsd is not None:
+            with contextlib.suppress(Exception):
+                await rsd.close()
+        return None
+    return rsd
+
+
 async def open_tunnels() -> list[RemoteServiceDiscoveryService]:
     """A connected RSD for every tunnel tunneld holds, skipping any that fail.
 
@@ -159,24 +197,27 @@ async def open_tunnels() -> list[RemoteServiceDiscoveryService]:
     :raises TunneldConnectionError: tunneld itself is not answering.
     """
     rsds: list[RemoteServiceDiscoveryService] = []
-    for entries in (await get_tunneld_tunnels()).values():
+    for entries in (await asyncio.to_thread(list_tunnels)).values():
         for entry in entries:
-            rsd = None
-            try:
-                rsd = RemoteServiceDiscoveryService(
-                    (entry["tunnel-address"], entry["tunnel-port"]),
-                    name=entry.get("interface"),
-                    auxiliary_metadata=entry.get("auxiliary-metadata"),
-                )
-                await rsd.connect()
-            except Exception as error:
-                logger.debug("skipping tunnel %s: %r", entry.get("interface"), error)
-                if rsd is not None:
-                    with contextlib.suppress(Exception):
-                        await rsd.close()
-                continue
-            rsds.append(rsd)
+            rsd = await _connect_entry(entry)
+            if rsd is not None:
+                rsds.append(rsd)
     return rsds
+
+
+async def connect_tunnel(udid: str) -> RemoteServiceDiscoveryService | None:
+    """An RSD connection to one device, over the cable if it has a tunnel there.
+
+    :returns: None when tunneld holds no tunnel for it that answers.
+    :raises TunneldConnectionError: tunneld itself is not answering.
+    """
+    entries = (await asyncio.to_thread(list_tunnels)).get(udid, [])
+    # The cable survives the phone sleeping or roaming between access points.
+    for entry in sorted(entries, key=lambda entry: transport_of(entry.get("interface")) != "usb"):
+        rsd = await _connect_entry(entry)
+        if rsd is not None:
+            return rsd
+    return None
 
 
 async def list_devices() -> list[dict]:
@@ -291,11 +332,13 @@ async def advertised_wifi_macs(timeout: float = 3.0) -> set[str]:
 
 
 def tunneld_tunnel_count() -> int | None:
-    """How many tunnels the daemon currently holds, or None if it is unreachable."""
-    from pymobiledevice3.tunneld.api import _list_tunnels
+    """How many tunnels the daemon currently holds, or None if it did not answer.
 
+    None means "could not tell", which callers must not treat as zero: the
+    watchdog once restarted a healthy daemon on exactly that confusion.
+    """
     try:
-        return sum(len(entries) for entries in _list_tunnels().values())
+        return sum(len(entries) for entries in list_tunnels().values())
     except Exception:
         return None
 
@@ -391,6 +434,72 @@ async def usb_udids() -> set[str]:
         return {device.serial for device in await list_mux_devices() if device.connection_type == "USB"}
     except Exception:
         return set()
+
+
+def remote_pair_records() -> dict[str, tuple[FilePath, bool]]:
+    """RemotePairing records by UDID: where each one is, and whether Wi-Fi can use it.
+
+    Wi-Fi discovery matches a phone's Bonjour advertisement against the altIRK
+    in its record. Records written by older pymobiledevice3 lack it, so such a
+    phone is never found over Wi-Fi, however long tunneld keeps looking. Reads
+    the records of whoever calls it -- for tunneld's own, that has to be root.
+    """
+    from pymobiledevice3.pair_records import iter_remote_pair_records_by_identifier
+    from pymobiledevice3.remote.tunnel_service import PEER_ALT_IRK_KEY
+
+    records: dict[str, tuple[FilePath, bool]] = {}
+    try:
+        for identifier, path, record in iter_remote_pair_records_by_identifier():
+            records[identifier] = (path, PEER_ALT_IRK_KEY in record)
+    except OSError:
+        pass
+    return records
+
+
+async def pair_for_wifi(udid: str) -> None:
+    """Write a RemotePairing record Wi-Fi can use, by pairing over the cable.
+
+    Pairing over the lockdown connection of a device that already trusts this
+    Mac is promptless, so this needs no one at the phone. A stale record is
+    moved aside first, because pairing is skipped for as long as it still
+    verifies, and put back if pairing fails. The backup's name must not start
+    with ``remote_``, or pymobiledevice3 would read it as a record.
+
+    :raises RuntimeError: pairing finished but the device gave no altIRK.
+    """
+    from pymobiledevice3 import pair_records
+    from pymobiledevice3.exceptions import RemotePairingCompletedError
+    from pymobiledevice3.lockdown import create_using_usbmux
+    from pymobiledevice3.remote.tunnel_service import PEER_ALT_IRK_KEY, RemotePairingLockdownService
+
+    record = pair_records.get_home_folder() / (
+        f"{pair_records.get_remote_pairing_record_filename(udid)}.{pair_records.PAIRING_RECORD_EXT}"
+    )
+    backup = record.with_name(f"stale-{record.stem}.bak")
+    had_record = record.exists()
+    if had_record:
+        record.replace(backup)
+    try:
+        # autopair=False: an untrusted device must not get a Trust prompt from a
+        # background job; it fails here instead and the old record comes back.
+        lockdown = await create_using_usbmux(serial=udid, autopair=False)
+        async with lockdown:
+            service = await RemotePairingLockdownService.create(lockdown)
+            try:
+                await service.connect(autopair=True)
+            except RemotePairingCompletedError:
+                pass  # the device hangs up once pairing is done
+            finally:
+                await service.close()
+        if not record.exists():
+            raise RuntimeError(f"pairing with {udid} wrote no record")
+    except BaseException:
+        if had_record and not record.exists():
+            backup.replace(record)
+        raise
+    backup.unlink(missing_ok=True)
+    if PEER_ALT_IRK_KEY not in plistlib.loads(record.read_bytes()):
+        raise RuntimeError(f"{udid} paired but gave no altIRK, so Wi-Fi still cannot match it")
 
 
 class PairingError(RuntimeError):
@@ -559,7 +668,7 @@ class DeviceSession:
         self._simulation = simulation
 
     async def _open_tunnel(self, udid: str) -> None:
-        rsd = await asyncio.wait_for(get_tunneld_device_by_udid(udid), OPEN_TIMEOUT)
+        rsd = await asyncio.wait_for(connect_tunnel(udid), OPEN_TIMEOUT)
         if rsd is None:
             # tunneld either holds no tunnel for the device or holds one that no
             # longer answers; from here the two are indistinguishable.

@@ -222,7 +222,7 @@ def create_app(on_idle: Callable[[], None] | None = None) -> FastAPI:
             raise HTTPException(status_code=409, detail="connect a device first")
         rsd = None
         try:
-            rsd = await engine.get_tunneld_device_by_udid(udid)
+            rsd = await engine.connect_tunnel(udid)
             if rsd is None:
                 raise RuntimeError(f"no tunnel for {udid}")
             await engine.mount_developer_image(rsd)
