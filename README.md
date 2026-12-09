@@ -30,6 +30,8 @@ sudo $(which sesame) daemon install     # the running daemon still has the old c
 sesame --version                        # e.g. sesame 0.1.1.dev30+ge46a1ec — the commit you are on
 ```
 
+Step by step, in Chinese, ready to copy: [docs/upgrade.md](docs/upgrade.md).
+
 Every commit installs as its own version, so an upgrade always lands on the latest one.
 `pipx upgrade` only moves a dependency when the new version requires it; `pipx reinstall sesame`
 rebuilds the environment with the newest of everything (`uv tool upgrade` already does).
