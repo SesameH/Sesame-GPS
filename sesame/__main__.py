@@ -169,6 +169,30 @@ def ensure_tunneld(gui_sudo: bool = False) -> bool:
 # -- launchd daemon --------------------------------------------------------
 
 
+# Waits between bootstrap attempts, about fifteen seconds in all.
+LAUNCHD_RETRY_DELAYS = (0.5, 1.0, 2.0, 4.0, 8.0)
+
+
+def launchd_replace(label: str, plist: Path) -> subprocess.CompletedProcess:
+    """Replace whatever is registered as ``label`` with ``plist``.
+
+    ``bootout`` returns before launchd has finished taking the old job down --
+    tunneld closes each of its tunnels first, which takes a moment -- and a
+    ``bootstrap`` issued in that window fails with "5: Input/output error".
+    So bootstrap is retried until the old job is gone.
+    """
+    # Fails harmlessly when nothing is registered.
+    subprocess.run(["launchctl", "bootout", f"system/{label}"], capture_output=True, check=False)
+    command = ["launchctl", "bootstrap", "system", str(plist)]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    for delay in LAUNCHD_RETRY_DELAYS:
+        if result.returncode == 0:
+            break
+        time.sleep(delay)
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+    return result
+
+
 def daemon_install(watchdog: bool = True) -> int:
     """Install tunneld as a LaunchDaemon so it survives reboots.
 
@@ -197,11 +221,11 @@ def daemon_install(watchdog: bool = True) -> int:
         plistlib.dump(plist, handle)
     LAUNCHD_PLIST.chmod(0o644)
 
-    # Replace any previous registration; bootout fails harmlessly when absent.
-    subprocess.run(["launchctl", "bootout", f"system/{LAUNCHD_LABEL}"], capture_output=True, check=False)
-    result = subprocess.run(["launchctl", "bootstrap", "system", str(LAUNCHD_PLIST)], check=False)
+    result = launchd_replace(LAUNCHD_LABEL, LAUNCHD_PLIST)
     if result.returncode != 0:
-        print(f"launchctl bootstrap 失敗（代碼 {result.returncode}）。", file=sys.stderr)
+        print(
+            f"launchctl bootstrap 失敗（代碼 {result.returncode}）：{result.stderr.strip()}", file=sys.stderr
+        )
         return result.returncode
 
     print(f"已安裝 {LAUNCHD_PLIST}。tunneld 現在開機就會自己跑，log 在 {LAUNCHD_LOG}。")
@@ -230,10 +254,9 @@ def _install_watchdog() -> int:
         plistlib.dump(plist, handle)
     WATCHDOG_PLIST.chmod(0o644)
 
-    subprocess.run(["launchctl", "bootout", f"system/{WATCHDOG_LABEL}"], capture_output=True, check=False)
-    result = subprocess.run(["launchctl", "bootstrap", "system", str(WATCHDOG_PLIST)], check=False)
+    result = launchd_replace(WATCHDOG_LABEL, WATCHDOG_PLIST)
     if result.returncode != 0:
-        print(f"看門狗 bootstrap 失敗（代碼 {result.returncode}）。", file=sys.stderr)
+        print(f"看門狗 bootstrap 失敗（代碼 {result.returncode}）：{result.stderr.strip()}", file=sys.stderr)
         return result.returncode
 
     print(f"已安裝看門狗。每 {WATCHDOG_INTERVAL} 秒檢查一次，tunneld 卡住就自動重啟，log 在 {WATCHDOG_LOG}。")

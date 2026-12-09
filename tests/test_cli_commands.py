@@ -113,9 +113,36 @@ def test_daemon_status_reports_both_facts(tmp_path, monkeypatch, capsys):
 def test_daemon_install_reports_a_failing_launchctl(as_root, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "LAUNCHD_PLIST", tmp_path / "com.sesame.tunneld.plist")
     monkeypatch.setattr(cli, "pymobiledevice3_path", lambda: "/fake/pymobiledevice3")
-    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 1))
-    assert cli.daemon_install() == 1
-    assert "bootstrap" in capsys.readouterr().err
+    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
+    monkeypatch.setattr(
+        cli.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 5, "", "Input/output error")
+    )
+    assert cli.daemon_install() == 5
+    err = capsys.readouterr().err
+    assert "bootstrap" in err
+    assert "Input/output error" in err
+
+
+def test_bootstrap_waits_out_the_old_job_shutting_down(monkeypatch, tmp_path):
+    calls = []
+    # The old tunneld is still closing its tunnels for the first two attempts.
+    outcomes = iter([5, 5, 0])
+
+    def fake_run(command, **kwargs):
+        calls.append(command[:2])
+        if command[1] == "bootstrap":
+            code = next(outcomes)
+            return subprocess.CompletedProcess(command, code, "", "" if code == 0 else "Input/output error")
+        return subprocess.CompletedProcess(command, 0)
+
+    slept = []
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    monkeypatch.setattr(cli.time, "sleep", slept.append)
+
+    result = cli.launchd_replace("com.sesame.tunneld", tmp_path / "x.plist")
+    assert result.returncode == 0
+    assert calls == [["launchctl", "bootout"]] + [["launchctl", "bootstrap"]] * 3
+    assert len(slept) == 2
 
 
 def test_daemon_install_needs_the_executable(as_root, monkeypatch, capsys):
