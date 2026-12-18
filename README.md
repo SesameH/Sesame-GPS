@@ -155,7 +155,7 @@ The four buttons all accept coordinates or a place name:
 - **Add to route** — append to the route, for typing an exact path
 - **Use current** — fill the field with the device's current simulated position
 
-The map opens over San Jose.
+The map opens over San Francisco.
 
 ## Routes
 

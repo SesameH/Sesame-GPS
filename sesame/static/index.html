@@ -130,6 +130,9 @@
       <button id="appendBtn" data-i18n="addToRoute"></button>
       <button id="fillBtn" data-i18n="useCurrent"></button>
     </div>
+    <div class="row">
+      <button id="startViewBtn" data-i18n="setStart"></button>
+    </div>
     <div class="hint" data-i18n="locationHint"></div>
   </section>
 
@@ -209,6 +212,8 @@ const STRINGS = {
     hintDraw: 'Click to add · drag a dot to move · right-click to delete · click the line to insert.',
     location: 'Location', placeInput: '37.3382, -121.8863 or San Jose City Hall',
     goHere: 'Go here', panOnly: 'Pan only', addToRoute: 'Add to route', useCurrent: 'Use current',
+    setStart: 'Open here next time',
+    startSaved: 'The map will open here from now on.',
     locationHint: 'Takes decimal, DMS or a Google Maps link; a place name is looked up first. '
       + 'Enter sends coordinates straight to the device, and only looks up a name.',
     route: 'Route', points: 'Points', length: 'Length', undo: 'Undo point', clearRoute: 'Clear route',
@@ -286,6 +291,8 @@ const STRINGS = {
     hintDraw: '點地圖加點 · 拖曳圓點移動 · 右鍵刪除 · 點線上插入中繼點。',
     location: '位置', placeInput: '37.3382, -121.8863 或 台北101',
     goHere: '定位到此', panOnly: '只移動地圖', addToRoute: '加到路線', useCurrent: '帶入目前位置',
+    setStart: '設為起始畫面',
+    startSaved: '以後地圖就從這裡開始。',
     locationHint: '座標吃十進位、DMS、Google Maps 連結；打地名會先查再填回座標。'
       + 'Enter：座標直接定位，地名先搜尋。',
     route: '路線', points: '節點', length: '長度', undo: '退一點', clearRoute: '清除路線',
@@ -373,7 +380,33 @@ function applyLanguage() {
   if (lastSnapshot) render(lastSnapshot);
 }
 
-const map = L.map('map', { zoomControl: true }).setView([37.3382, -121.8863], 13);
+const map = L.map('map', { zoomControl: true }).setView([37.7749, -122.4194], 13);
+
+// Where the map opens. San Francisco above is only the fallback: the view saved by
+// "open here next time" wins, so nobody has to fly home on every launch. The
+// device's own GPS cannot serve as the centre -- the simulation channel writes
+// coordinates and never reads them back.
+const START_VIEW_KEY = 'sesame.startView';
+
+function restoreStartView() {
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(START_VIEW_KEY)); }
+  catch (error) { return; }  // private mode, or a hand-edited value
+  if (!saved || !Number.isFinite(saved.lat) || !Number.isFinite(saved.lon)) return;
+  map.setView([saved.lat, saved.lon], Number.isFinite(saved.zoom) ? saved.zoom : map.getZoom());
+}
+
+function rememberStartView() {
+  const centre = map.getCenter();
+  try {
+    localStorage.setItem(START_VIEW_KEY, JSON.stringify({
+      lat: centre.lat, lon: centre.lng, zoom: map.getZoom(),
+    }));
+  } catch (error) { /* private mode */ }
+  toast(t('startSaved'));
+}
+
+restoreStartView();
 
 // Every source here is keyless. CARTO's basemaps now stamp "API KEY REQUIRED"
 // across each tile *and still answer 200*, so a paid source fails silently as a
@@ -835,6 +868,8 @@ $('appendBtn').onclick = async () => {
   focusOn(point);
   setMode('draw');
 };
+
+$('startViewBtn').onclick = rememberStartView;
 
 $('fillBtn').onclick = () => {
   if (!state.lastPosition) { toast(t('noSimulatedPosition')); return; }
