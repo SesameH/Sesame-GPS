@@ -287,10 +287,10 @@ def test_serve_hands_off_to_a_running_instance(monkeypatch, capsys):
     monkeypatch.setattr(cli, "sesame_already_serving", lambda url, **k: True)
     monkeypatch.setattr(cli.webbrowser, "open", opened.append)
 
-    def fail(*args, **kwargs):
+    def fail(servers):
         raise AssertionError("must not start a second server")
 
-    monkeypatch.setattr(cli.uvicorn, "Server", fail)
+    monkeypatch.setattr(cli, "run_instances", fail)
 
     assert cli.serve(_args()) == 0
     assert opened == ["http://127.0.0.1:8765"]
@@ -309,17 +309,40 @@ def test_serve_runs_the_server(monkeypatch):
     started = []
     monkeypatch.setattr(cli, "sesame_already_serving", lambda url, **k: False)
     monkeypatch.setattr(cli, "port_is_free", lambda host, port: (True, ""))
+    monkeypatch.setattr(cli, "run_instances", started.extend)
 
-    class FakeServer:
-        def __init__(self, config):
-            self.config = config
-
-        def run(self):
-            started.append(True)
-
-    monkeypatch.setattr(cli.uvicorn, "Server", FakeServer)
     assert cli.serve(_args()) == 0
-    assert started == [True]
+    assert [server.config.port for server in started] == [8765]
+
+
+def test_serve_starts_one_server_per_instance(monkeypatch):
+    started = []
+    monkeypatch.setattr(cli, "free_ports", lambda host, first, count: [9001, 9002, 9003])
+    monkeypatch.setattr(cli, "run_instances", started.extend)
+
+    assert cli.serve(_args(instances=3)) == 0
+    # Separate servers, so each window drives its own phone.
+    assert [server.config.port for server in started] == [9001, 9002, 9003]
+    assert len({id(server.config.app) for server in started}) == 3
+
+
+def test_asking_for_instances_does_not_hand_off_to_a_running_one(monkeypatch):
+    # One instance landing on a running sesame is a second double-click; asking
+    # for several is a deliberate request for more windows.
+    started = []
+    monkeypatch.setattr(cli, "sesame_already_serving", lambda url, **k: True)
+    monkeypatch.setattr(cli, "free_ports", lambda host, first, count: [8766, 8767])
+    monkeypatch.setattr(cli, "run_instances", started.extend)
+
+    assert cli.serve(_args(instances=2)) == 0
+    assert [server.config.port for server in started] == [8766, 8767]
+
+
+def test_serve_reports_when_there_are_not_enough_free_ports(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "free_ports", lambda host, first, count: [9001])
+
+    assert cli.serve(_args(instances=2)) == 1
+    assert "找不到 2 個空的連接埠" in capsys.readouterr().err
 
 
 def test_serve_warns_when_the_tunnel_will_not_start(monkeypatch, capsys):
@@ -327,14 +350,7 @@ def test_serve_warns_when_the_tunnel_will_not_start(monkeypatch, capsys):
     monkeypatch.setattr(cli, "port_is_free", lambda host, port: (True, ""))
     monkeypatch.setattr(cli, "ensure_tunneld", lambda gui_sudo=False: False)
 
-    class FakeServer:
-        def __init__(self, config):
-            pass
-
-        def run(self):
-            pass
-
-    monkeypatch.setattr(cli.uvicorn, "Server", FakeServer)
+    monkeypatch.setattr(cli, "run_instances", lambda servers: None)
     # The interface still opens; it just cannot find devices.
     assert cli.serve(_args(tunneld=True)) == 0
     assert "抓不到裝置" in capsys.readouterr().err

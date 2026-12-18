@@ -155,7 +155,7 @@ The four buttons all accept coordinates or a place name:
 - **Add to route** — append to the route, for typing an exact path
 - **Use current** — fill the field with the device's current simulated position
 
-The map opens over San Jose.
+The map opens over San Francisco.
 
 ## Routes
 
@@ -189,6 +189,20 @@ replaced, so it asks first.
 
 Saves live in `~/.sesame/routes.json`, not in the browser — they survive a cleared cache and
 read the same in every window.
+
+### Two phones at once
+
+One server drives one device, so a second phone needs a second server. Ask for both at
+once:
+
+```bash
+sesame --instances 2 --open
+```
+
+Each window is independent — its own device, route, speed and progress. Ports are taken
+from `--port` upward, stepping over anything already listening, and one Ctrl-C stops them
+all. They share one `tunneld` (it already holds a tunnel per device) and one saved-route
+library, so a route saved in one window shows up in the other after a reload.
 
 ## Device discovery
 

@@ -1,6 +1,8 @@
 """Startup path: tunneld detection, autostart, and the LaunchDaemon plist."""
 
+import argparse
 import plistlib
+import signal
 import socket
 import subprocess
 import time
@@ -554,3 +556,80 @@ def test_every_daemon_action_is_reachable():
         argparse.ArgumentParser.add_argument = original
 
     assert {"start", "restart", "install", "uninstall", "status"} <= parser_choices
+
+
+# -- several instances -----------------------------------------------------
+
+
+def test_free_ports_steps_over_what_is_taken():
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        busy = taken.getsockname()[1]
+        ports = cli.free_ports("127.0.0.1", busy, 2)
+    assert len(ports) == 2
+    assert busy not in ports
+    assert all(port > busy for port in ports)
+
+
+def test_free_ports_gives_back_what_it_found_when_the_span_runs_out():
+    # Port 1 is reserved, so a span of one over it can never be filled.
+    assert cli.free_ports("127.0.0.1", 1, 2, span=1) == []
+
+
+def test_free_ports_counts_from_the_port_it_is_given():
+    assert cli.free_ports("127.0.0.1", 8765, 3)[0] >= 8765
+
+
+def test_serve_refuses_a_nonsense_instance_count(capsys):
+    args = argparse.Namespace(
+        host="127.0.0.1", port=8765, open=False, instances=0,
+        tunneld=False, gui_sudo=False, quit_on_close=False, verbose=False,
+    )
+    assert cli.serve(args) == 1
+    assert "--instances" in capsys.readouterr().err
+
+
+def test_serve_refuses_more_instances_than_the_cap(capsys):
+    args = argparse.Namespace(
+        host="127.0.0.1", port=8765, open=False, instances=cli.MAX_INSTANCES + 1,
+        tunneld=False, gui_sudo=False, quit_on_close=False, verbose=False,
+    )
+    assert cli.serve(args) == 1
+    assert str(cli.MAX_INSTANCES) in capsys.readouterr().err
+
+
+def test_an_instance_leaves_signal_handling_to_the_launcher():
+    # uvicorn installs one handler per server and the last wins, which would
+    # strand every instance but one on Ctrl-C.
+    instance = cli.make_instance("127.0.0.1", 8765, quit_on_close=False)
+    before = signal.getsignal(signal.SIGINT)
+    with instance.capture_signals():
+        assert signal.getsignal(signal.SIGINT) is before
+
+
+def test_quit_on_close_stops_only_its_own_instance(monkeypatch):
+    # Each app is handed a callback that stops its own server; one window
+    # closing must not take the other phone's window down with it.
+    callbacks = []
+    real = cli.create_app
+
+    def capturing(on_idle=None):
+        callbacks.append(on_idle)
+        return real(on_idle=on_idle)
+
+    monkeypatch.setattr(cli, "create_app", capturing)
+    first = cli.make_instance("127.0.0.1", 8765, quit_on_close=True)
+    second = cli.make_instance("127.0.0.1", 8766, quit_on_close=True)
+
+    callbacks[0]()
+    assert first.should_exit is True
+    assert second.should_exit is False
+
+
+def test_without_quit_on_close_an_instance_gets_no_idle_callback(monkeypatch):
+    seen = []
+    real = cli.create_app
+    monkeypatch.setattr(cli, "create_app", lambda on_idle=None: seen.append(on_idle) or real(on_idle=on_idle))
+    cli.make_instance("127.0.0.1", 8765, quit_on_close=False)
+    assert seen == [None]

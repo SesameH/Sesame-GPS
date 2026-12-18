@@ -12,6 +12,7 @@ import os
 import plistlib
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -904,17 +905,102 @@ def port_holder(port: int) -> str | None:
         return None
 
 
+# One window per device: the sessions are per-server, so several phones need
+# several servers. Eight is well past anyone's cable drawer and keeps a typo
+# from launching hundreds.
+MAX_INSTANCES = 8
+
+PORT_SEARCH_SPAN = 100
+
+
+def free_ports(host: str, first: int, count: int, span: int = PORT_SEARCH_SPAN) -> list[int]:
+    """Up to ``count`` bindable ports, counting up from ``first``.
+
+    Ports in use are stepped over rather than reported: with several instances
+    the numbers themselves do not matter, only that nothing collides. A short
+    list means the span ran out, which is the caller's to explain.
+    """
+    found: list[int] = []
+    for port in range(first, first + span):
+        if len(found) == count:
+            break
+        free, _ = port_is_free(host, port)
+        if free:
+            found.append(port)
+    return found
+
+
+class Instance(uvicorn.Server):
+    """A server whose signals the launcher handles.
+
+    uvicorn installs a handler per server and the last one installed wins, so
+    several of them in one process would leave all but the last running on
+    Ctrl-C. These capture nothing; :func:`run_instances` stops them together.
+    """
+
+    @contextlib.contextmanager
+    def capture_signals(self):
+        yield
+
+
+def make_instance(host: str, port: int, quit_on_close: bool) -> Instance:
+    """A server and the app it serves, wired so the app can stop its own server.
+
+    Built by hand rather than through ``uvicorn.run`` so that closing the last
+    browser on one instance ends that instance only -- the others say nothing
+    about each other.
+    """
+    instance: Instance
+
+    def request_shutdown() -> None:
+        instance.should_exit = True
+
+    app = create_app(on_idle=request_shutdown if quit_on_close else None)
+    instance = Instance(uvicorn.Config(app, host=host, port=port, log_level="warning"))
+    return instance
+
+
+def run_instances(servers: list[Instance]) -> None:
+    """Run every instance in this process until they are all done."""
+
+    def stop(_signal: int, _frame) -> None:
+        for server in servers:
+            # A second Ctrl-C means the user is done waiting, which is also
+            # what uvicorn's own handler does with one.
+            if server.should_exit:
+                server.force_exit = True
+            server.should_exit = True
+
+    previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        asyncio.run(_serve_all(servers))
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+async def _serve_all(servers: list[Instance]) -> None:
+    await asyncio.gather(*(server.serve() for server in servers))
+
+
 def serve(args: argparse.Namespace) -> int:
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
     )
 
+    count = getattr(args, "instances", 1)
+    if not 1 <= count <= MAX_INSTANCES:
+        print(f"--instances 要在 1 到 {MAX_INSTANCES} 之間。", file=sys.stderr)
+        return 1
+
     url = f"http://{args.host}:{args.port}"
 
     # Double-clicking a second time should land on the running instance rather
-    # than dying on a port collision the user never sees.
-    if sesame_already_serving(url):
+    # than dying on a port collision the user never sees. Asking for several
+    # instances is a deliberate "give me more windows", so it starts them even
+    # when one is already up -- the search below simply steps over its port.
+    if count == 1 and sesame_already_serving(url):
         print(f"已經有一個 sesame 在 {url}，直接開過去。", flush=True)
         webbrowser.open(url)
         return 0
@@ -924,35 +1010,43 @@ def serve(args: argparse.Namespace) -> int:
 
     # uvicorn swallows a bind failure and calls sys.exit(), so the collision has
     # to be caught here to be reportable.
-    free, reason = port_is_free(args.host, args.port)
-    if not free:
-        # Starting tunneld can take half a minute, which is long enough for an
-        # instance to have finished starting since the check at the top.
-        if sesame_already_serving(url):
-            print(f"已經有一個 sesame 在 {url}，直接開過去。", flush=True)
-            webbrowser.open(url)
-            return 0
-        holder = port_holder(args.port)
-        blame = f"佔用它的是 {holder}。" if holder else reason
-        alert(
-            f"開不起來：{args.host}:{args.port} 被別的程式佔用了。\n\n{blame}\n\n"
-            f"換一個連接埠：sesame --port 8766",
-            args.gui_sudo,
-        )
-        return 1
+    if count == 1:
+        free, reason = port_is_free(args.host, args.port)
+        if not free:
+            # Starting tunneld can take half a minute, which is long enough for
+            # an instance to have finished starting since the check at the top.
+            if sesame_already_serving(url):
+                print(f"已經有一個 sesame 在 {url}，直接開過去。", flush=True)
+                webbrowser.open(url)
+                return 0
+            holder = port_holder(args.port)
+            blame = f"佔用它的是 {holder}。" if holder else reason
+            alert(
+                f"開不起來：{args.host}:{args.port} 被別的程式佔用了。\n\n{blame}\n\n"
+                f"換一個連接埠：sesame --port 8766",
+                args.gui_sudo,
+            )
+            return 1
+        ports = [args.port]
+    else:
+        ports = free_ports(args.host, args.port, count)
+        if len(ports) < count:
+            alert(
+                f"找不到 {count} 個空的連接埠（從 {args.port} 往上找了 {PORT_SEARCH_SPAN} 個）。\n\n"
+                f"換一個起點：sesame --instances {count} --port 9000",
+                args.gui_sudo,
+            )
+            return 1
 
-    print(f"sesame listening on {url}", flush=True)
-    if args.open:
-        webbrowser.open(url)
+    servers = [make_instance(args.host, port, args.quit_on_close) for port in ports]
 
-    # Built by hand rather than via uvicorn.run so the app can ask the server
-    # to stop when the last browser goes away.
-    def request_shutdown() -> None:
-        server.should_exit = True
+    for port in ports:
+        instance_url = f"http://{args.host}:{port}"
+        print(f"sesame listening on {instance_url}", flush=True)
+        if args.open:
+            webbrowser.open(instance_url)
 
-    app = create_app(on_idle=request_shutdown if args.quit_on_close else None)
-    server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port, log_level="warning"))
-    server.run()
+    run_instances(servers)
     return 0
 
 
@@ -965,6 +1059,16 @@ def main() -> None:
     serve_parser.add_argument("--host", default="127.0.0.1")
     serve_parser.add_argument("--port", type=int, default=8765)
     serve_parser.add_argument("--open", action="store_true", help="啟動後自動開瀏覽器")
+    serve_parser.add_argument(
+        "--instances",
+        type=int,
+        default=1,
+        metavar="N",
+        help=(
+            f"同時開 N 個獨立的介面，一台手機一個（1-{MAX_INSTANCES}，預設 1）。"
+            "連接埠從 --port 往上找沒被佔用的"
+        ),
+    )
     serve_parser.add_argument(
         "--no-tunneld",
         dest="tunneld",

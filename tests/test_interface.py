@@ -66,11 +66,11 @@ def test_every_pairing_code_can_be_phrased():
         assert codes <= keyed, f"{language} cannot phrase {codes - keyed}"
 
 
-def test_the_map_opens_over_san_jose():
+def test_the_map_opens_over_san_francisco():
     centre = re.search(r"setView\(\[([-\d.]+), ([-\d.]+)\]", INDEX.read_text())
     latitude, longitude = float(centre.group(1)), float(centre.group(2))
-    assert latitude == pytest.approx(37.34, abs=0.2)
-    assert longitude == pytest.approx(-121.89, abs=0.2)
+    assert latitude == pytest.approx(37.77, abs=0.2)
+    assert longitude == pytest.approx(-122.42, abs=0.2)
 
 
 def test_english_is_the_default():
